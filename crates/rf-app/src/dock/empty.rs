@@ -52,6 +52,7 @@ pub struct TrayShape {
 /// The right island's controls: the tray strip's cells and chevron (when there is a strip, which makes the island `tray_extra` units
 /// wider), the island's own `buttons` (network, volume, Windows Security, safe removal: as many as it shows now, whichever they are),
 /// the clock and the bell, in the order and at the distances `right.rs` builds them.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, buttons: usize) -> Vec<Box4> {
     right_controls_with(clock_width, tray, tray_extra, &vec![plan::BUTTON; buttons])
 }
@@ -82,6 +83,98 @@ pub fn right_controls_with(clock_width: f32, tray: Option<TrayShape>, tray_extra
     let bell = clock + clock_width + plan::RIGHT_GAP;
     out.push([clock, y(plan::CLOCK_H), clock_width, plan::CLOCK_H]);
     out.push([bell, y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
+    out
+}
+
+/// Additive companion to [`right_controls_with`] including external widget boxes at the island start,
+/// before the clock, and/or after the clock. Returns [`right_controls_with`] verbatim when all slices are empty.
+pub fn right_controls_with_widgets(
+    clock_width: f32,
+    tray: Option<TrayShape>,
+    tray_extra: f32,
+    widths: &[f32],
+    start_widgets: &[f32],
+    before_widgets: &[f32],
+    after_widgets: &[f32],
+) -> Vec<Box4> {
+    if start_widgets.is_empty() && before_widgets.is_empty() && after_widgets.is_empty() {
+        return right_controls_with(clock_width, tray, tray_extra, widths);
+    }
+    let y = |h: f32| (SIDE_HEIGHT - h) / 2.0;
+    let mut out = Vec::new();
+    let mut x = plan::SIDE_PAD;
+    if !start_widgets.is_empty() {
+        let mut sat = x;
+        for w in start_widgets {
+            out.push([sat, y(plan::CLOCK_H), *w, plan::CLOCK_H]);
+            sat += w + plan::RIGHT_GAP;
+        }
+        x += plan::widgets_block_of(start_widgets);
+    }
+    if let Some(t) = tray {
+        for j in 0..t.visible {
+            let [bx, by, bw, bh] = ts::cell_box(j);
+            out.push([x + bx, y(ts::strip_h()) + by, bw, bh]);
+        }
+        if t.chevron {
+            out.push([x + ts::chevron_x(t.visible), y(ts::CELL), ts::CHEVRON_W, ts::CELL]);
+        }
+        x += tray_extra;
+    }
+    let mut at = x;
+    for w in widths {
+        out.push([at, y(plan::BUTTON), *w, plan::BUTTON]);
+        at += w + plan::RIGHT_GAP;
+    }
+    let mut wat = x + plan::status_block_of(widths);
+    for w in before_widgets {
+        out.push([wat, y(plan::CLOCK_H), *w, plan::CLOCK_H]);
+        wat += w + plan::RIGHT_GAP;
+    }
+    let clock = x + plan::status_block_of(widths) + plan::widgets_block_of(before_widgets);
+    out.push([clock, y(plan::CLOCK_H), clock_width, plan::CLOCK_H]);
+    let mut aat = clock + clock_width + plan::RIGHT_GAP;
+    for w in after_widgets {
+        out.push([aat, y(plan::CLOCK_H), *w, plan::CLOCK_H]);
+        aat += w + plan::RIGHT_GAP;
+    }
+    let bell = clock + clock_width + plan::widgets_after_block_of(after_widgets) + plan::RIGHT_GAP;
+    out.push([bell, y(plan::BUTTON), plan::BUTTON, plan::BUTTON]);
+    out
+}
+
+/// Additive companion to [`left_controls_secondary`] including external widget boxes before and/or
+/// after the weather block. Returns [`left_controls_secondary`] verbatim when both slices are empty.
+pub fn left_controls_with_widgets(
+    search: rf_win::dock::monitors::Search,
+    before_widgets: &[f32],
+    weather_width: Option<f32>,
+    after_widgets: &[f32],
+) -> Vec<Box4> {
+    let mut out = left_controls_secondary(search);
+    if before_widgets.is_empty() && after_widgets.is_empty() {
+        return out;
+    }
+    let y = |h: f32| (SIDE_HEIGHT - h) / 2.0;
+    let mut x = plan::left_width_with(plan::shown_search(search), None, None) - plan::SIDE_PAD;
+    if !before_widgets.is_empty() {
+        let mut wat = x + plan::WEATHER_GAP;
+        for w in before_widgets {
+            out.push([wat, y(plan::CLOCK_H), *w, plan::CLOCK_H]);
+            wat += w + plan::RIGHT_GAP;
+        }
+        x += plan::widgets_left_block_of(before_widgets);
+    }
+    if let Some(ww) = weather_width {
+        x += plan::WEATHER_GAP + ww;
+    }
+    if !after_widgets.is_empty() {
+        let mut aat = x + plan::WEATHER_GAP;
+        for w in after_widgets {
+            out.push([aat, y(plan::CLOCK_H), *w, plan::CLOCK_H]);
+            aat += w + plan::RIGHT_GAP;
+        }
+    }
     out
 }
 
@@ -416,5 +509,46 @@ mod tests {
         assert!(side_is_empty(w, tall, &c, (x, 12.0)), "above the button in the tall glass");
         assert!(side_is_empty(w, tall, &c, (x, 62.0)), "below it");
         assert!(!side_is_empty(w, tall, &c, (x, 80.0)), "outside the glass is not its empty glass");
+    }
+
+    #[test]
+    fn external_widgets_shift_clock_and_leave_empty_unchanged() {
+        let lines = ClockLines { time: "14:05".into(), date: "12.11.2026".into() };
+        let cw = plan::clock_width(&lines);
+        assert_eq!(
+            right_controls_with_widgets(cw, None, 0.0, &[plan::BUTTON, plan::BUTTON], &[], &[], &[]),
+            right_controls_with(cw, None, 0.0, &[plan::BUTTON, plan::BUTTON])
+        );
+
+        let before = [78.0, 32.0];
+        let after = [64.0];
+        let c = right_controls_with_widgets(cw, None, 0.0, &[plan::BUTTON, plan::BUTTON], &[], &before, &after);
+        assert_eq!(c.len(), 2 + 2 + 1 + 1 + 1);
+        let bell = c.last().unwrap();
+        let expected_w = plan::right_width_with_widgets(&lines, &[plan::BUTTON, plan::BUTTON], &[], &before, &after);
+        assert_eq!(bell[0] + bell[2] + plan::SIDE_PAD, expected_w);
+
+        let start = [88.0];
+        let tray = Some(TrayShape { visible: 2, chevron: true });
+        let tray_extra = ts::Layout { visible: vec![0, 1], overflow: vec![], chevron: true }.extra_width();
+        let status = [plan::BUTTON, plan::BUTTON];
+        let cs = right_controls_with_widgets(cw, tray, tray_extra, &status, &start, &before, &after);
+        assert_eq!(cs.len(), 1 + 3 + 2 + 2 + 1 + 1 + 1);
+        assert_eq!(cs[0][0], plan::SIDE_PAD);
+        assert_eq!(cs[0][2], 88.0);
+        assert_eq!(cs[1][0], plan::SIDE_PAD + plan::widgets_block_of(&start) + ts::cell_box(0)[0]);
+        assert_eq!(cs[4][0], plan::SIDE_PAD + plan::widgets_block_of(&start) + tray_extra);
+        let bell_s = cs.last().unwrap();
+        let expected_ws = plan::right_width_with_widgets(&lines, &status, &start, &before, &after) + tray_extra;
+        assert_eq!(bell_s[0] + bell_s[2] + plan::SIDE_PAD, expected_ws);
+
+        use rf_win::dock::monitors::Search;
+        assert_eq!(left_controls_with_widgets(Search::Field, &[], Some(40.0), &[]), left_controls_secondary(Search::Field));
+        let lc = left_controls_with_widgets(Search::Field, &[72.0], Some(40.0), &[54.0]);
+        assert_eq!(lc.len(), 2 + 1 + 1);
+        let base_left = plan::left_width_with(Some(Search::Field), None, None) + plan::WEATHER_GAP + 40.0;
+        let expected_left = plan::left_width_with_widgets(base_left, &[72.0], &[54.0]);
+        let last = lc.last().unwrap();
+        assert_eq!(last[0] + last[2] + plan::SIDE_PAD, expected_left);
     }
 }

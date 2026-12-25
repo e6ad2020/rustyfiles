@@ -387,6 +387,180 @@ pub fn status_block_of(widths: &[f32]) -> f32 {
     if widths.is_empty() { 0.0 } else { widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * RIGHT_GAP + RIGHT_SEP_GAP + SEPARATOR_WIDTH + RIGHT_SEP_GAP }
 }
 
+// ---- external declarative widgets (right island, beside the clock; zero change when empty)
+
+pub const WIDGET_MIN_W: f32 = rf_core::dock_widget::MIN_WIDTH_UNITS_FLOOR;
+pub const WIDGET_MAX_W: f32 = rf_core::dock_widget::MIN_WIDTH_UNITS_CEIL;
+pub const WIDGET_ICON: f32 = 16.0;
+pub const WIDGET_ICON_GAP: f32 = 5.0;
+pub const WIDGET_PAD_X: f32 = 8.0;
+pub const WIDGET_PRIMARY_CHAR: f32 = 7.8;
+pub const WIDGET_SUB_CHAR: f32 = 7.0;
+pub const WIDGET_WIDE_CHAR: f32 = 12.0;
+pub const WIDGET_PRIMARY_SIZE: f32 = 13.0;
+pub const WIDGET_PRIMARY_LINE: f32 = 16.0;
+pub const WIDGET_SUB_SIZE: f32 = 12.0;
+pub const WIDGET_SUB_LINE: f32 = 15.0;
+
+/// Font, line-height, icon, and width-estimate metrics for one [`rf_core::dock_widget::WidgetTextSize`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidgetTextMetrics {
+    pub primary_size: f32,
+    pub primary_line: f32,
+    pub sub_size: f32,
+    pub sub_line: f32,
+    pub single_size: f32,
+    pub single_line: f32,
+    pub icon_size: f32,
+    pub primary_char: f32,
+    pub sub_char: f32,
+    pub wide_char: f32,
+    pub max_w: f32,
+    pub bold_primary: bool,
+}
+
+/// Returns glyph and pill-width metrics for `size`. Two-line heights stay safely within [`CLOCK_H`] (`36.0`).
+pub fn widget_text_metrics(size: rf_core::dock_widget::WidgetTextSize) -> WidgetTextMetrics {
+    use rf_core::dock_widget::WidgetTextSize as S;
+    match size {
+        S::Normal | S::Other => WidgetTextMetrics {
+            primary_size: WIDGET_PRIMARY_SIZE,
+            primary_line: WIDGET_PRIMARY_LINE,
+            sub_size: WIDGET_SUB_SIZE,
+            sub_line: WIDGET_SUB_LINE,
+            single_size: 14.0,
+            single_line: 18.0,
+            icon_size: WIDGET_ICON,
+            primary_char: WIDGET_PRIMARY_CHAR,
+            sub_char: WIDGET_SUB_CHAR,
+            wide_char: WIDGET_WIDE_CHAR,
+            max_w: 160.0,
+            bold_primary: false,
+        },
+        S::Large => WidgetTextMetrics {
+            primary_size: 14.5,
+            primary_line: 17.5,
+            sub_size: 13.0,
+            sub_line: 15.5,
+            single_size: 16.0,
+            single_line: 20.0,
+            icon_size: 18.0,
+            primary_char: 8.6,
+            sub_char: 7.6,
+            wide_char: 13.5,
+            max_w: 185.0,
+            bold_primary: false,
+        },
+        S::Xlarge => WidgetTextMetrics {
+            primary_size: 16.0,
+            primary_line: 18.5,
+            sub_size: 14.0,
+            sub_line: 16.5,
+            single_size: 18.0,
+            single_line: 22.0,
+            icon_size: 19.0,
+            primary_char: 9.5,
+            sub_char: 8.4,
+            wide_char: 15.0,
+            max_w: WIDGET_MAX_W,
+            bold_primary: true,
+        },
+    }
+}
+
+/// Progressive collapse mode for external widget pills on narrow monitors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidgetDisplayMode {
+    Full,
+    Compact,
+    IconOnly,
+}
+
+/// Estimated horizontal width (dock units) of a widget text line, accounting for CJK wide chars.
+pub fn widget_text_width_wide(text: &str, char_w: f32, wide_w: f32) -> f32 {
+    let full = text.chars().filter(|&c| wide(c)).count();
+    full as f32 * wide_w + (text.chars().count() - full) as f32 * char_w
+}
+
+/// Width (dock units) of one external widget pill for `mode`.
+pub fn widget_pill_width(w: &rf_core::dock_widget::ValidatedWidget, secondary: Option<&str>, mode: WidgetDisplayMode) -> f32 {
+    let m = widget_text_metrics(w.pill.text_size);
+    let icon_part = if w.pill.icon.is_some() { m.icon_size + WIDGET_ICON_GAP } else { 0.0 };
+    match mode {
+        WidgetDisplayMode::IconOnly => BUTTON,
+        WidgetDisplayMode::Compact => {
+            let label = secondary.filter(|s| !s.is_empty()).unwrap_or(&w.pill.primary_text);
+            let raw = WIDGET_PAD_X * 2.0 + icon_part + widget_text_width_wide(label, m.sub_char, m.wide_char);
+            raw.clamp(WIDGET_MIN_W, m.max_w)
+        }
+        WidgetDisplayMode::Full => {
+            let single_line = w.pill.primary_text.is_empty() || secondary.is_none();
+            let text_w = if single_line {
+                let scale = m.single_size / m.primary_size;
+                let ch = m.primary_char * scale;
+                let wide_w = m.wide_char * scale;
+                let line = if w.pill.primary_text.is_empty() { secondary.unwrap_or("") } else { &w.pill.primary_text };
+                widget_text_width_wide(line, ch, wide_w)
+            } else {
+                let top = widget_text_width_wide(&w.pill.primary_text, m.primary_char, m.wide_char);
+                let sub = secondary.map_or(0.0, |s| widget_text_width_wide(s, m.sub_char, m.wide_char));
+                top.max(sub)
+            };
+            let raw = WIDGET_PAD_X * 2.0 + icon_part + text_w;
+            raw.max(w.pill.min_width_units.unwrap_or(0.0)).clamp(WIDGET_MIN_W, m.max_w)
+        }
+    }
+}
+
+/// Total width (dock units) added by external widgets between the status separator and the clock,
+/// or at the leading edge before the tray strip. Strictly `0.0` when empty.
+pub fn widgets_block_of(widths: &[f32]) -> f32 {
+    if widths.is_empty() { 0.0 } else { widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * RIGHT_GAP + RIGHT_SEP_GAP + SEPARATOR_WIDTH + RIGHT_SEP_GAP }
+}
+
+/// Total width (dock units) added by external widgets placed between the clock and the bell.
+pub fn widgets_after_block_of(widths: &[f32]) -> f32 {
+    if widths.is_empty() { 0.0 } else { RIGHT_GAP + widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * RIGHT_GAP }
+}
+
+/// Total width (dock units) added by a group of external widgets on the left island.
+pub fn widgets_left_block_of(widths: &[f32]) -> f32 {
+    if widths.is_empty() { 0.0 } else { WEATHER_GAP + widths.iter().sum::<f32>() + (widths.len() - 1) as f32 * RIGHT_GAP }
+}
+
+/// Additive companion to [`right_width_with`] including external widget widths at the island start,
+/// before the clock, and after the clock.
+pub fn right_width_with_widgets(lines: &ClockLines, status_widths: &[f32], start_widgets: &[f32], before_widgets: &[f32], after_widgets: &[f32]) -> f32 {
+    right_width_with(lines, status_widths) + widgets_block_of(start_widgets) + widgets_block_of(before_widgets) + widgets_after_block_of(after_widgets)
+}
+
+/// Additive companion to `left_width_*` including external widget widths before and after weather.
+pub fn left_width_with_widgets(base_left: f32, before_widgets: &[f32], after_widgets: &[f32]) -> f32 {
+    base_left + widgets_left_block_of(before_widgets) + widgets_left_block_of(after_widgets)
+}
+
+/// Picks the widest display mode that still leaves room for the middle island (mirrors [`condition_line_fits`]).
+pub fn choose_widget_mode(display_units: f32, left_units: f32, middle_units: f32, right_base_units: f32, full_extra: f32, compact_extra: f32) -> WidgetDisplayMode {
+    if condition_line_fits(display_units, right_base_units + full_extra, middle_units, left_units) {
+        WidgetDisplayMode::Full
+    } else if condition_line_fits(display_units, right_base_units + compact_extra, middle_units, left_units) {
+        WidgetDisplayMode::Compact
+    } else {
+        WidgetDisplayMode::IconOnly
+    }
+}
+
+/// Picks the widest display mode for left-island external widgets without squeezing the middle island.
+pub fn choose_left_widget_mode(display_units: f32, left_base_units: f32, middle_units: f32, right_units: f32, full_extra: f32, compact_extra: f32) -> WidgetDisplayMode {
+    if condition_line_fits(display_units, right_units, middle_units, left_base_units + full_extra) {
+        WidgetDisplayMode::Full
+    } else if condition_line_fits(display_units, right_units, middle_units, left_base_units + compact_extra) {
+        WidgetDisplayMode::Compact
+    } else {
+        WidgetDisplayMode::IconOnly
+    }
+}
+
 /// A secondary monitor's right island: the clock and, when there is room, the bell. The tray strip, the network and the volume buttons
 /// and the separator after them stay on the primary monitor's. Dock units.
 pub fn right_width_secondary(clock_width: f32, bell: bool) -> f32 {
@@ -1262,5 +1436,123 @@ mod search_setting_tests {
         assert_eq!(icon - none, LOGO_GAP + SEARCH_BUTTON);
         assert_eq!(left_width_with(None, None, None), SIDE_PAD + LOGO + SIDE_PAD, "the logo alone");
         assert_eq!(left_width_with(Some(Search::Field), Some("12°"), None), SEARCH_LEFT + SEARCH_W + WEATHER_GAP + weather_width_lines("12°", None) + SIDE_PAD);
+    }
+}
+
+#[cfg(test)]
+mod external_widget_plan_tests {
+    use super::*;
+    use rf_core::dock_widget::{
+        CountdownFormat, IconTint, ValidatedCountdown, ValidatedPill, ValidatedWidget, WidgetDir, WidgetIcon, WidgetPosition, WidgetSlot, WidgetTextSize,
+    };
+
+    fn sample_widget(min_w: Option<f32>) -> ValidatedWidget {
+        ValidatedWidget {
+            id: "rustyfiles-prayer".into(),
+            pid: 100,
+            pid_start_unix_ms: 1000,
+            updated_at_unix: 1000,
+            ttl_secs: 120,
+            title: "Prayer Times".into(),
+            dir: WidgetDir::Auto,
+            slot: WidgetSlot::Right,
+            position: WidgetPosition::Before,
+            order: 100,
+            pill: ValidatedPill {
+                icon: Some(WidgetIcon::Moon),
+                icon_tint: IconTint::Default,
+                primary_text: "Asr 15:18".into(),
+                secondary_text: None,
+                countdown: Some(ValidatedCountdown {
+                    target_unix: 2000,
+                    prefix: "in ".into(),
+                    expired_text: "Now".into(),
+                    show_seconds_under_secs: 60,
+                    format: CountdownFormat::Hm,
+                    unit_h: "h".into(),
+                    unit_m: "m".into(),
+                    unit_s: "s".into(),
+                }),
+                min_width_units: min_w,
+                tooltip: None,
+                text_size: WidgetTextSize::Normal,
+            },
+            panel: None,
+        }
+    }
+
+    #[test]
+    fn empty_widgets_leave_island_widths_unchanged() {
+        let lines = ClockLines { time: "14:05".into(), date: "24.12.2026".into() };
+        assert_eq!(widgets_block_of(&[]), 0.0);
+        assert_eq!(widgets_after_block_of(&[]), 0.0);
+        assert_eq!(widgets_left_block_of(&[]), 0.0);
+        assert_eq!(right_width_with_widgets(&lines, &[BUTTON, BUTTON], &[], &[], &[]), right_width_with(&lines, &[BUTTON, BUTTON]));
+        assert_eq!(right_width_with_widgets(&lines, &[BUTTON, BUTTON], &[90.0], &[], &[]), right_width_with(&lines, &[BUTTON, BUTTON]) + widgets_block_of(&[90.0]));
+        assert_eq!(left_width_with_widgets(310.0, &[], &[]), 310.0);
+    }
+
+    #[test]
+    fn widget_text_sizes_fit_clock_height_and_scale_pill_widths() {
+        let normal_m = widget_text_metrics(WidgetTextSize::Normal);
+        assert!(normal_m.primary_size >= CLOCK_TIME_SIZE);
+        assert!(normal_m.sub_size >= CLOCK_DATE_SIZE);
+        for size in [WidgetTextSize::Normal, WidgetTextSize::Large, WidgetTextSize::Xlarge] {
+            let m = widget_text_metrics(size);
+            assert!(m.primary_line + m.sub_line <= CLOCK_H, "{size:?} two-line height exceeds CLOCK_H");
+            assert!(m.single_line <= CLOCK_H, "{size:?} single-line height exceeds CLOCK_H");
+        }
+
+        let mut normal = sample_widget(None);
+        normal.pill.text_size = WidgetTextSize::Normal;
+        let mut large = sample_widget(None);
+        large.pill.text_size = WidgetTextSize::Large;
+        let mut xlarge = sample_widget(None);
+        xlarge.pill.text_size = WidgetTextSize::Xlarge;
+
+        let wn = widget_pill_width(&normal, Some("in 1h 24m"), WidgetDisplayMode::Full);
+        let wl = widget_pill_width(&large, Some("in 1h 24m"), WidgetDisplayMode::Full);
+        let wx = widget_pill_width(&xlarge, Some("in 1h 24m"), WidgetDisplayMode::Full);
+        assert!(wn < wl && wl < wx, "expected {wn} < {wl} < {wx}");
+        assert!(wx <= widget_text_metrics(WidgetTextSize::Xlarge).max_w);
+
+        normal.pill.primary_text.clear();
+        large.pill.primary_text.clear();
+        xlarge.pill.primary_text.clear();
+        let sn = widget_pill_width(&normal, Some("in 1h 24m"), WidgetDisplayMode::Full);
+        let sl = widget_pill_width(&large, Some("in 1h 24m"), WidgetDisplayMode::Full);
+        let sx = widget_pill_width(&xlarge, Some("in 1h 24m"), WidgetDisplayMode::Full);
+        assert!(sn < sl && sl < sx, "expected single-line {sn} < {sl} < {sx}");
+    }
+
+    #[test]
+    fn min_width_units_keeps_pill_width_stable_across_countdown_updates() {
+        let w = sample_widget(Some(110.0));
+        let a = widget_pill_width(&w, Some("in 1h 24m"), WidgetDisplayMode::Full);
+        let b = widget_pill_width(&w, Some("in 59m"), WidgetDisplayMode::Full);
+        let c = widget_pill_width(&w, Some("in 5s"), WidgetDisplayMode::Full);
+        assert_eq!(a, 110.0);
+        assert_eq!(b, 110.0);
+        assert_eq!(c, 110.0);
+        assert_eq!(widget_pill_width(&w, Some("in 59m"), WidgetDisplayMode::IconOnly), BUTTON);
+
+        let mut no_icon = sample_widget(None);
+        no_icon.pill.icon = None;
+        let with_ic = widget_pill_width(&sample_widget(None), Some("in 59m"), WidgetDisplayMode::Full);
+        let without_ic = widget_pill_width(&no_icon, Some("in 59m"), WidgetDisplayMode::Full);
+        assert!(without_ic < with_ic);
+    }
+
+    #[test]
+    fn collapses_full_to_compact_to_icon_only_before_squeezing_middle() {
+        // Plenty of room -> Full.
+        assert_eq!(choose_widget_mode(1920.0, 200.0, 400.0, 200.0, 120.0, 70.0), WidgetDisplayMode::Full);
+        assert_eq!(choose_left_widget_mode(1920.0, 200.0, 400.0, 200.0, 120.0, 70.0), WidgetDisplayMode::Full);
+        // Fits compact but not full (2*12 + 2*8 + 200 + 200 + 400 = 840; display 930 leaves 90).
+        assert_eq!(choose_widget_mode(930.0, 200.0, 400.0, 200.0, 120.0, 70.0), WidgetDisplayMode::Compact);
+        assert_eq!(choose_left_widget_mode(930.0, 200.0, 400.0, 200.0, 120.0, 70.0), WidgetDisplayMode::Compact);
+        // Too tight for compact -> IconOnly.
+        assert_eq!(choose_widget_mode(900.0, 200.0, 400.0, 200.0, 120.0, 70.0), WidgetDisplayMode::IconOnly);
+        assert_eq!(choose_left_widget_mode(900.0, 200.0, 400.0, 200.0, 120.0, 70.0), WidgetDisplayMode::IconOnly);
     }
 }

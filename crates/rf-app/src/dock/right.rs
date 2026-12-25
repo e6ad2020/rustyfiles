@@ -48,6 +48,8 @@ pub struct RightIsland {
     seconds: bool,
     /// The task that keeps the clock on time; replaced (and so ended) when `seconds` changes.
     clock_task: Option<Task<()>>,
+    /// Wakes on the next external widget countdown boundary (dropped when no widget has a countdown).
+    widget_countdown_task: Option<Task<()>>,
     reported: f32,
     /// What the tray strip adds to the island's width (logical px; 0 without one).
     tray_extra: f32,
@@ -159,8 +161,12 @@ impl RightIsland {
             })
             .detach();
         }
-        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
+        let mut island = RightIsland { glass, mon, content, lines, seconds: clock_seconds_on(cx), clock_task: None, widget_countdown_task: None, reported, tray_extra: 0.0, focus: None, drives_read: false, status_press: None, lang: Default::default(), vol_rest: 0.0, tip_on: None, ime_icons: Default::default() };
         cx.observe_global::<super::sysstate::SysState>(|_, cx| cx.notify()).detach();
+        if mon.is_home() {
+            cx.observe_global::<super::widgets_feed::DockWidgets>(|me, cx| me.widgets_changed(cx)).detach();
+            island.sync_widget_timer(cx);
+        }
         island.start_clock(cx);
         island
     }
@@ -246,7 +252,7 @@ impl RightIsland {
             // already shown, and only with the pointer on the button: the island is not always told the pointer left (`tip_on` may
             // be stale), and a tip opened from here then stood where the pointer was not. After this update, not inside it (issue
             // 193: showing the tip reads this island).
-            if self.tip_on == Some(OwnTip::Status(Status::ImeMode))
+            if self.tip_on.as_ref() == Some(&OwnTip::Status(Status::ImeMode))
                 && let Some(anchor) = self.own_anchor(OwnTip::Status(Status::ImeMode), cx)
                 && geo::cursor().is_some_and(|(x, y)| anchor.rect.contains(x, y))
             {
@@ -326,7 +332,8 @@ impl RightIsland {
         let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
         let unit = super::host::side_unit_on(self.mon, cx)?;
         let u = |v: f32| rf_win::dock::layout::px(v, unit);
-        Some((glass.left + u(plan::SIDE_PAD + self.tray_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
+        let start_extra = if self.mon.is_home() { plan::widgets_block_of(&self.home_widget_layout(cx).start_widths) } else { 0.0 };
+        Some((glass.left + u(plan::SIDE_PAD + start_extra + self.tray_extra), u(plan::BUTTON + plan::RIGHT_GAP), u(plan::BUTTON), glass))
     }
 
     /// Where the pointer at `cursor` would put a dragged button: `None` when it is away from the island (more than the island's
@@ -434,18 +441,134 @@ impl RightIsland {
         cx.notify();
     }
 
+    /// External Dock widgets changed (or the feature was toggled off): refresh the countdown timer,
+    /// report any width delta > 0.5 px, and redraw.
+    pub fn widgets_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_widget_timer(cx);
+        let w = self.wanted_width(cx);
+        if (w - self.reported).abs() > 0.5 {
+            self.reported = w;
+            super::host::set_width(self.mon, Kind::Right, w, cx);
+        }
+        cx.notify();
+    }
+
+    /// Runs a single wall-clock-aligned timer for the earliest external widget countdown tick.
+    /// Dropped completely when no active widget has a countdown.
+    fn sync_widget_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.mon.is_home() {
+            self.widget_countdown_task = None;
+            return;
+        }
+        let now_ms = super::widgets_feed::now_unix_ms();
+        let next_ms = super::widgets_feed::list(cx)
+            .iter()
+            .filter(|w| w.slot == rf_core::dock_widget::WidgetSlot::Right)
+            .filter_map(|w| w.pill.countdown.as_ref().and_then(|c| rf_core::dock_widget::next_countdown_tick_ms(c, now_ms)))
+            .min();
+        let Some(wait_ms) = next_ms else {
+            self.widget_countdown_task = None;
+            return;
+        };
+        let wait = Duration::from_millis(wait_ms.max(50));
+        self.widget_countdown_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |me, cx| {
+                me.sync_widget_timer(cx);
+                let w = me.wanted_width(cx);
+                if (w - me.reported).abs() > 0.5 {
+                    me.reported = w;
+                    super::host::set_width(me.mon, Kind::Right, w, cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Computes active right-island external widgets split into before-clock and after-clock groups,
+    /// their shared display mode, and their pill widths on the home dock.
+    fn home_widget_layout(&self, cx: &App) -> RightWidgetLayout {
+        if !self.mon.is_home() {
+            return RightWidgetLayout::default();
+        }
+        let all: Vec<rf_core::dock_widget::ValidatedWidget> = super::widgets_feed::list(cx)
+            .into_iter()
+            .filter(|w| w.slot == rf_core::dock_widget::WidgetSlot::Right)
+            .collect();
+        if all.is_empty() {
+            return RightWidgetLayout::default();
+        }
+        let mut start = Vec::new();
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for w in all {
+            match w.position {
+                rf_core::dock_widget::WidgetPosition::Start => start.push(w),
+                rf_core::dock_widget::WidgetPosition::After => after.push(w),
+                rf_core::dock_widget::WidgetPosition::Before | rf_core::dock_widget::WidgetPosition::Other => before.push(w),
+            }
+        }
+        if super::host::vertical(cx) {
+            let start_widths = vec![plan::CLOCK_H; start.len()];
+            let before_widths = vec![plan::CLOCK_H; before.len()];
+            let after_widths = vec![plan::CLOCK_H; after.len()];
+            return RightWidgetLayout {
+                start,
+                before,
+                after,
+                mode: plan::WidgetDisplayMode::Compact,
+                start_widths,
+                before_widths,
+                after_widths,
+            };
+        }
+        let now = super::widgets_feed::now_unix_secs();
+        let widths_for = |items: &[rf_core::dock_widget::ValidatedWidget], mode| -> Vec<f32> {
+            items
+                .iter()
+                .map(|w| {
+                    let sub = widget_secondary_text(w, now);
+                    plan::widget_pill_width(w, sub.as_deref(), mode)
+                })
+                .collect()
+        };
+        let start_full = widths_for(&start, plan::WidgetDisplayMode::Full);
+        let before_full = widths_for(&before, plan::WidgetDisplayMode::Full);
+        let after_full = widths_for(&after, plan::WidgetDisplayMode::Full);
+        let start_compact = widths_for(&start, plan::WidgetDisplayMode::Compact);
+        let before_compact = widths_for(&before, plan::WidgetDisplayMode::Compact);
+        let after_compact = widths_for(&after, plan::WidgetDisplayMode::Compact);
+        let full_extra = plan::widgets_block_of(&start_full) + plan::widgets_block_of(&before_full) + plan::widgets_after_block_of(&after_full);
+        let compact_extra = plan::widgets_block_of(&start_compact) + plan::widgets_block_of(&before_compact) + plan::widgets_after_block_of(&after_compact);
+        let mode = match super::host::widget_room(cx) {
+            Some((display, left, middle)) => {
+                let right_base = plan::right_width_with(&self.lines, &self.status_widths(cx)) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
+                plan::choose_widget_mode(display, left, middle, right_base, full_extra, compact_extra)
+            }
+            None => plan::WidgetDisplayMode::Full,
+        };
+        let (start_widths, before_widths, after_widths) = match mode {
+            plan::WidgetDisplayMode::Full => (start_full, before_full, after_full),
+            plan::WidgetDisplayMode::Compact => (start_compact, before_compact, after_compact),
+            plan::WidgetDisplayMode::IconOnly => (vec![plan::BUTTON; start.len()], vec![plan::BUTTON; before.len()], vec![plan::BUTTON; after.len()]),
+        };
+        RightWidgetLayout { start, before, after, mode, start_widths, before_widths, after_widths }
+    }
+
     /// The width the content needs now (logical px). The primary monitor's: the symbols, the clock and the bell, and the tray strip's
     /// room; a secondary monitor's: the clock and, when there is room, the bell.
     fn wanted_width(&self, cx: &App) -> f32 {
+        let wl = self.home_widget_layout(cx);
+        let widgets_extra = plan::widgets_block_of(&wl.start_widths) + plan::widgets_block_of(&wl.before_widths) + plan::widgets_after_block_of(&wl.after_widths);
         if super::host::vertical(cx) {
             let buttons = self.status_buttons(cx).len();
             let status = plan::status_block(buttons);
             // (the clock's length along the edge is its packed lines' height, never less than the horizontal block's, issue 1932)
             let clock = plan::vertical_height(&self.lines, plan::vertical_room(super::host::side_height_on(self.mon, cx))).max(plan::CLOCK_H);
-            return 2.0 * plan::SIDE_PAD + status + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
+            return 2.0 * plan::SIDE_PAD + status + widgets_extra + clock + self.tray_extra + if self.content.bell { plan::RIGHT_GAP + plan::BUTTON } else { 0.0 } + if self.mon.is_home() && show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 };
         }
         if self.mon.is_home() {
-            plan::right_width_with(&self.lines, &self.status_widths(cx)) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
+            plan::right_width_with_widgets(&self.lines, &self.status_widths(cx), &wl.start_widths, &wl.before_widths, &wl.after_widths) + self.tray_extra + if show_desktop_on(cx) { plan::SHOW_DESKTOP_EXTRA } else { 0.0 }
         } else {
             plan::right_width_secondary(plan::clock_width(&self.lines), self.content.bell)
         }
@@ -605,14 +728,16 @@ impl RightIsland {
         let visible = shape.map_or(0, |s| s.visible);
         let has_chevron = shape.is_some_and(|s| s.chevron);
         let buttons = self.status_buttons(cx);
-        classify_home_hit(hit, visible, has_chevron, &buttons, for_menu)
+        let wl = self.home_widget_layout(cx);
+        classify_home_hit_with_widgets(hit, wl.start.len(), visible, has_chevron, &buttons, wl.before.len(), wl.after.len(), for_menu)
     }
 
     /// The boxes of the island's controls, dock units from its glass's top left corner (`empty.rs`).
     fn controls(&self, cx: &App) -> Vec<[f32; 4]> {
         let clock_width = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
         if self.mon.is_home() {
-            let mut c = super::empty::right_controls_with(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx));
+            let wl = self.home_widget_layout(cx);
+            let mut c = super::empty::right_controls_with_widgets(clock_width, super::tray_strip::shape(cx), self.tray_extra, &self.status_widths(cx), &wl.start_widths, &wl.before_widths, &wl.after_widths);
             // the "Show desktop" strip after the bell (the last box), the island's full height
             if show_desktop_on(cx)
                 && let Some(bell) = c.last().copied()
@@ -631,7 +756,7 @@ impl RightIsland {
     fn own_hover(&mut self, which: OwnTip, on: bool, cx: &mut Context<Self>) {
         if !on {
             // (moving from one control to the next is a leave and then an enter: the tip is told only if nothing was entered)
-            self.tip_on = self.tip_on.filter(|t| *t != which);
+            self.tip_on = self.tip_on.take().filter(|t| *t != which);
             cx.spawn(async move |this, cx| {
                 let still = this.update(cx, |me, _| me.tip_on.is_some()).unwrap_or(false);
                 if !still {
@@ -641,7 +766,7 @@ impl RightIsland {
             .detach();
             return;
         }
-        self.tip_on = Some(which);
+        self.tip_on = Some(which.clone());
         let anchor = self.own_anchor(which, cx);
         super::tray_tip::hover(anchor, cx);
     }
@@ -651,18 +776,22 @@ impl RightIsland {
         let glass = rf_win::dock::layout::edge_axes(super::host::current_glass_rect_on(self.mon, Kind::Right, cx)?, super::host::dock_edge(cx));
         let unit = super::host::side_unit_on(self.mon, cx)?;
         let clock_w = if super::host::vertical(cx) { self.vertical_clock_h(cx) } else { plan::clock_width(&self.lines) };
+        let wl = self.home_widget_layout(cx);
         let (controls, first_button) = if self.mon.is_home() {
             let shape = super::tray_strip::shape(cx);
             let cells = shape.map_or(0, |s| s.visible + usize::from(s.chevron));
-            (super::empty::right_controls_with(clock_w, shape, self.tray_extra, &self.status_widths(cx)), cells)
+            (super::empty::right_controls_with_widgets(clock_w, shape, self.tray_extra, &self.status_widths(cx), &wl.start_widths, &wl.before_widths, &wl.after_widths), wl.start.len() + cells)
         } else {
             (super::empty::right_controls_secondary(clock_w, self.content.bell), 0)
         };
         let buttons = self.status_buttons(cx);
-        let clock_ix = if self.mon.is_home() { first_button + buttons.len() } else { 0 };
-        let (ix, text) = match which {
+        let first_before = first_button + buttons.len();
+        let clock_ix = if self.mon.is_home() { first_before + wl.before.len() } else { 0 };
+        let first_after = clock_ix + 1;
+        let bell_ix = first_after + if self.mon.is_home() { wl.after.len() } else { 0 };
+        let (ix, text) = match &which {
             OwnTip::Status(s) => (
-                first_button + buttons.iter().position(|b| *b == s)?,
+                first_button + buttons.iter().position(|b| b == s)?,
                 // (the battery says its level and what it is doing, as Windows' own does)
                 match s {
                     Status::Battery => super::sysstate::battery_tip(cx),
@@ -673,15 +802,28 @@ impl RightIsland {
                     Status::ImeMode if self.ime_off() => crate::t!("IME devre dışı").to_string(),
                     Status::ImeMode => self.lang.mode.map_or_else(|| self.lang.ime.clone(), |m| super::island_menu::mode_name(m).to_string()),
                     // (the input language with an IME: the IME in use by its name, when it can be told)
-                    Status::Language if self.lang.ime_layout => self.lang.tool.as_ref().map_or_else(|| super::status_card::name(s).to_string(), |t| t.name.clone()),
-                    _ => super::status_card::name(s).to_string(),
+                    Status::Language if self.lang.ime_layout => self.lang.tool.as_ref().map_or_else(|| super::status_card::name(*s).to_string(), |t| t.name.clone()),
+                    _ => super::status_card::name(*s).to_string(),
                 },
             ),
+            OwnTip::Widget(id) => {
+                if let Some(pos) = wl.start.iter().position(|w| w.id == *id) {
+                    let w = &wl.start[pos];
+                    (pos, w.pill.tooltip.clone().unwrap_or_else(|| w.title.clone()))
+                } else if let Some(pos) = wl.before.iter().position(|w| w.id == *id) {
+                    let w = &wl.before[pos];
+                    (first_before + pos, w.pill.tooltip.clone().unwrap_or_else(|| w.title.clone()))
+                } else {
+                    let pos = wl.after.iter().position(|w| w.id == *id)?;
+                    let w = &wl.after[pos];
+                    (first_after + pos, w.pill.tooltip.clone().unwrap_or_else(|| w.title.clone()))
+                }
+            }
             OwnTip::Clock => (clock_ix, rf_win::dock::clock::long_date().unwrap_or_else(|| self.lines.date.clone())),
-            OwnTip::Bell => (clock_ix + 1, crate::t!("Bildirimler").to_string()),
-            OwnTip::ShowDesktop => (clock_ix + 2, crate::t!("Masaüstünü göster").to_string()),
+            OwnTip::Bell => (bell_ix, crate::t!("Bildirimler").to_string()),
+            OwnTip::ShowDesktop => (bell_ix + 1, crate::t!("Masaüstünü göster").to_string()),
         };
-        let b = match (which, controls.get(ix).copied()) {
+        let b = match (&which, controls.get(ix).copied()) {
             (_, Some(b)) => b,
             // (the "Show desktop" strip is not among the controls: it stands after the bell, the island's full height)
             (OwnTip::ShowDesktop, None) => {
@@ -1072,9 +1214,10 @@ fn show_desktop_strip(pal: Palette, k: f32, vertical: bool) -> impl IntoElement 
 }
 
 /// One of the island's own controls that has a tooltip (`RightIsland::own_hover`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum OwnTip {
     Status(Status),
+    Widget(String),
     Clock,
     Bell,
     ShowDesktop,
@@ -1082,14 +1225,27 @@ enum OwnTip {
 
 impl OwnTip {
     /// The tip machine's key: apart from every tray icon's (theirs are hashes; the chevron's is `u64::MAX`).
-    fn key(self) -> super::tray_source::IconKey {
-        let n = match self {
-            OwnTip::Status(s) => 4 + s as u64,
-            OwnTip::Clock => 1,
-            OwnTip::Bell => 2,
-            OwnTip::ShowDesktop => 3,
-        };
-        u64::MAX - 0x100 - n
+    fn key(&self) -> super::tray_source::IconKey {
+        match self {
+            OwnTip::Widget(id) => {
+                let mut h = 0xcbf2_9ce4_8422_2325_u64;
+                for b in id.as_bytes() {
+                    h ^= u64::from(*b);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                u64::MAX - 0x1000 - (h % 0x00FF_FFFF)
+            }
+            other => {
+                let n = match other {
+                    OwnTip::Status(s) => 4 + *s as u64,
+                    OwnTip::Clock => 1,
+                    OwnTip::Bell => 2,
+                    OwnTip::ShowDesktop => 3,
+                    OwnTip::Widget(_) => 0,
+                };
+                u64::MAX - 0x100 - n
+            }
+        }
     }
 }
 
@@ -1158,7 +1314,7 @@ impl RightIsland {
         let Some((after, muted)) = turn_system_volume(notches, wheel_step(cx.try_global::<crate::settings::Settings>(), true)) else { return };
         cx.stop_propagation();
         // the tip above the symbol says the new level at once (the snapshot may not have it yet)
-        if self.tip_on == Some(OwnTip::Status(Status::Volume))
+        if self.tip_on.as_ref() == Some(&OwnTip::Status(Status::Volume))
             && let Some(mut anchor) = self.own_anchor(OwnTip::Status(Status::Volume), cx)
         {
             anchor.text = volume_tip(Some((after, muted)));
@@ -1307,6 +1463,11 @@ impl Render for RightIsland {
 
         // the island's own buttons, in the user's order (none on a secondary monitor's island, and none when the user hid them all)
         let buttons = self.status_buttons(cx);
+        let wl = self.home_widget_layout(cx);
+        let has_start = !wl.start.is_empty();
+        let has_before = !wl.before.is_empty();
+        let has_after = !wl.after.is_empty();
+        let has_widgets = has_start || has_before || has_after;
         // (issue 1932: on the right edge the island is a narrow column, so the clock breaks at its separators into as many centred
         // lines as the column holds — `plan::vertical_lines` — shrunk only when one piece alone is wider than the column; the
         // block takes their height, `vertical_clock_h`)
@@ -1328,11 +1489,33 @@ impl Render for RightIsland {
         } else {
             (plan::CLOCK_H, vec![])
         };
+        let now_unix = if has_widgets { super::widgets_feed::now_unix_secs() } else { 0 };
+        let build_widgets_row = |items: &[rf_core::dock_widget::ValidatedWidget], widths: &[f32], id_prefix: &'static str, cx: &mut Context<Self>| {
+            let mut row = h_flex().flex_shrink_0().items_center().when(vertical, |d| d.flex_col().w_full());
+            for (i, (w, pill_w)) in items.iter().zip(widths).enumerate() {
+                let id_tip = w.id.clone();
+                let id_click = w.id.clone();
+                let pill = external_widget_pill(w, *pill_w, wl.mode, vertical, now_unix, pal, k, move |cx| on_widget_click(&id_click, mon, cx));
+                row = row.child(
+                    div()
+                        .id((id_prefix, i))
+                        .when(!vertical, |d| d.ml(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k)))
+                        .when(vertical, |d| d.mt(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k)).w_full())
+                        .on_hover(cx.listener(move |me, on: &bool, _, cx| me.own_hover(OwnTip::Widget(id_tip.clone()), *on, cx)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| super::tray_tip::press(cx))
+                        .child(pill),
+                );
+            }
+            row
+        };
+        let widgets_start_row = has_start.then(|| build_widgets_row(&wl.start, &wl.start_widths, "dock-ext-widget-start", cx));
+        let widgets_before_row = has_before.then(|| build_widgets_row(&wl.before, &wl.before_widths, "dock-ext-widget", cx));
+        let widgets_after_row = has_after.then(|| build_widgets_row(&wl.after, &wl.after_widths, "dock-ext-widget-after", cx));
         let clock = v_flex()
             .id("dock-clock")
-            // (the gap after the separator that follows the buttons; without buttons there is no separator)
-            .when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(plan::clock_width(&self.lines) * k)))
-            .when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
+            // (the gap after the separator that follows the buttons or before-clock widgets; without either there is no separator)
+            .when(!vertical, |d| d.ml(px(if buttons.is_empty() && !has_before { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w(px(plan::clock_width(&self.lines) * k)))
+            .when(vertical, |d| d.mt(px(if buttons.is_empty() && !has_before { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full())
             .h(px(clock_h * k))
             .px(px(plan::CLOCK_PAD / 2.0 * k))
             .when(!vertical, |d| d.items_end()).when(vertical, |d| d.items_center())
@@ -1407,6 +1590,9 @@ impl Render for RightIsland {
         });
 
         // the other programs' tray icons, with a thin separator after them (nothing at all without a tray source); the primary monitor's
+        if home {
+            super::tray_strip::set_start_offset(plan::widgets_block_of(&wl.start_widths));
+        }
         let tray = if home { super::tray_strip::strip_element(pal, cx) } else { None };
 
         // (keys are listened to, and focus tracked, only while a strip is drawn)
@@ -1418,7 +1604,7 @@ impl Render for RightIsland {
             .children(snow)
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full
             // glass menu; the controls are told from the glass by their boxes, `empty.rs::right_controls`, which mirror the row below
-            // in its order and distances: tray strip, the island's own buttons, separator, clock, bell; change one, change both)
+            // in its order and distances: leading widgets, tray strip, the island's own buttons, separator, widgets, separator, clock, bell; change one, change both)
             .on_mouse_up(MouseButton::Right, cx.listener(|me, ev: &MouseUpEvent, _, cx| me.right_click(ev.position, ev.modifiers.shift, cx)))
             // a double click there: the desktop (`left_down`)
             .on_mouse_down(MouseButton::Left, cx.listener(|me, ev: &MouseDownEvent, _, cx| me.left_down(ev.position, ev.click_count, cx)))
@@ -1434,13 +1620,41 @@ impl Render for RightIsland {
                 .size_full()
                 .when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
                 .items_center()
+                // external declarative widgets at the leading edge (before tray/status icons)
+                .when_some(widgets_start_row, |d, row| {
+                    d.child(row).child(
+                        div()
+                            .when(!vertical, |d| {
+                                d.ml(px(plan::RIGHT_SEP_GAP * k))
+                                    .mr(px(plan::RIGHT_SEP_GAP * k))
+                                    .w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k))
+                                    .h(px(plan::RIGHT_SEP_HEIGHT * k))
+                            })
+                            .when(vertical, |d| {
+                                d.mt(px(plan::RIGHT_SEP_GAP * k))
+                                    .mb(px(plan::RIGHT_SEP_GAP * k))
+                                    .h(px(rf_win::dock::layout::SEPARATOR_WIDTH * k))
+                                    .w(px(plan::RIGHT_SEP_HEIGHT * k))
+                            })
+                            .bg(pal.separator().hsla()),
+                    )
+                })
                 .children(tray)
                 // the island's own buttons (`status_row` above), then the separator
                 .children(status_row)
                 .when(!buttons.is_empty(), |d| {
                     d.child(div().when(!vertical, |d| d.ml(px(plan::RIGHT_SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.mt(px(plan::RIGHT_SEP_GAP * k)).h(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).w(px(plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
                 })
+                // external declarative widgets before the clock (only when dock_external_widgets is on and >=1 widget is live)
+                .when_some(widgets_before_row, |d, row| {
+                    d.child(div().when(!vertical, |d| d.ml(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k))).when(vertical, |d| d.mt(px(if buttons.is_empty() { 0.0 } else { plan::RIGHT_SEP_GAP } * k)).w_full()).child(row))
+                        .child(div().when(!vertical, |d| d.ml(px(plan::RIGHT_SEP_GAP * k)).w(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).h(px(plan::RIGHT_SEP_HEIGHT * k))).when(vertical, |d| d.mt(px(plan::RIGHT_SEP_GAP * k)).h(px(rf_win::dock::layout::SEPARATOR_WIDTH * k)).w(px(plan::RIGHT_SEP_HEIGHT * k))).bg(pal.separator().hsla()))
+                })
                 .child(clock)
+                // external declarative widgets after the clock (between clock and bell)
+                .when_some(widgets_after_row, |d, row| {
+                    d.child(div().when(!vertical, |d| d.ml(px(plan::RIGHT_GAP * k))).when(vertical, |d| d.mt(px(plan::RIGHT_GAP * k)).w_full()).child(row))
+                })
                 .when(self.content.bell, |d| {
                     d.child(
                         div()
@@ -1467,17 +1681,251 @@ impl Render for RightIsland {
     }
 }
 
+struct RightWidgetLayout {
+    start: Vec<rf_core::dock_widget::ValidatedWidget>,
+    before: Vec<rf_core::dock_widget::ValidatedWidget>,
+    after: Vec<rf_core::dock_widget::ValidatedWidget>,
+    mode: plan::WidgetDisplayMode,
+    start_widths: Vec<f32>,
+    before_widths: Vec<f32>,
+    after_widths: Vec<f32>,
+}
+
+impl Default for RightWidgetLayout {
+    fn default() -> Self {
+        Self {
+            start: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            mode: plan::WidgetDisplayMode::Full,
+            start_widths: Vec::new(),
+            before_widths: Vec::new(),
+            after_widths: Vec::new(),
+        }
+    }
+}
+
+/// Resolves the secondary line for a widget pill: live countdown overrides static `secondary_text`.
+pub(super) fn widget_secondary_text(w: &rf_core::dock_widget::ValidatedWidget, now_unix: i64) -> Option<String> {
+    if let Some(cd) = &w.pill.countdown {
+        Some(rf_core::dock_widget::format_pill_countdown(cd, now_unix))
+    } else {
+        w.pill.secondary_text.clone()
+    }
+}
+
+pub(super) fn widget_icon(icon: rf_core::dock_widget::WidgetIcon) -> L {
+    use rf_core::dock_widget::WidgetIcon as W;
+    match icon {
+        W::Moon => L::Moon,
+        W::Sun => L::Sun,
+        W::Sunset => L::Sunset,
+        W::SunMoon => L::SunMoon,
+        W::CloudSun => L::CloudSun,
+        W::CloudMoon => L::CloudMoon,
+        W::Clock => L::Clock,
+        W::Timer => L::Timer,
+        W::Bell => L::Bell,
+        W::BellOff => L::BellOff,
+        W::Calendar => L::Calendar,
+        W::CalendarClock => L::CalendarClock,
+        W::Sparkles => L::Sparkles,
+        W::Star => L::Star,
+        W::Puzzle => L::Puzzle,
+    }
+}
+
+fn on_widget_click(id: &str, mon: MonId, cx: &mut App) {
+    super::panel::toggle_widget(id, mon, cx);
+}
+
+pub(super) fn external_widget_pill(
+    w: &rf_core::dock_widget::ValidatedWidget,
+    width: f32,
+    mode: plan::WidgetDisplayMode,
+    vertical: bool,
+    now_unix: i64,
+    pal: Palette,
+    k: f32,
+    on_click: impl Fn(&mut App) + 'static,
+) -> gpui::AnyElement {
+    let (hover, pressed) = (pal.hover_fill().hsla(), pal.press_plate().hsla());
+    let icon_color = match w.pill.icon_tint {
+        rf_core::dock_widget::IconTint::Accent => super::panel_parts::Look::of(pal).accent,
+        rf_core::dock_widget::IconTint::Muted => pal.text_secondary().hsla(),
+        rf_core::dock_widget::IconTint::Default | rf_core::dock_widget::IconTint::Other => pal.text().hsla(),
+    };
+    let rtl = w.is_rtl();
+    let m = plan::widget_text_metrics(w.pill.text_size);
+    let secondary = widget_secondary_text(w, now_unix);
+    let glyph = w.pill.icon.map(|ic| Icon::new(widget_icon(ic)).size(px(m.icon_size * k)).text_color(icon_color));
+
+    let base = div()
+        .id(SharedString::from(format!("dock-widget-{}", w.id)))
+        .h(px(plan::CLOCK_H * k))
+        .rounded(px(8. * k))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
+        .on_click(move |_, _, cx| on_click(cx));
+
+    if vertical {
+        let short = secondary.unwrap_or_else(|| w.pill.primary_text.clone());
+        return base
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(1. * k))
+            .children(glyph)
+            .child(
+                div()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(px(m.sub_size * k))
+                    .line_height(px(m.sub_line * k))
+                    .text_color(pal.text_secondary().hsla())
+                    .text_center()
+                    .child(SharedString::from(short)),
+            )
+            .into_any_element();
+    }
+
+    match mode {
+        plan::WidgetDisplayMode::IconOnly => {
+            let ic = w.pill.icon.unwrap_or(rf_core::dock_widget::WidgetIcon::Clock);
+            base.w(px(width * k))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(widget_icon(ic)).size(px(m.icon_size * k)).text_color(icon_color))
+                .into_any_element()
+        }
+        plan::WidgetDisplayMode::Compact => {
+            let label = secondary.filter(|s| !s.is_empty()).unwrap_or_else(|| w.pill.primary_text.clone());
+            let text_el = div()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_size(px(m.sub_size * k))
+                .line_height(px(m.sub_line * k))
+                .text_color(pal.text().hsla())
+                .when(m.bold_primary, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .when(rtl, |d| d.text_right())
+                .child(SharedString::from(label));
+            let row = base
+                .w(px(width * k))
+                .px(px(plan::WIDGET_PAD_X * k))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(plan::WIDGET_ICON_GAP * k));
+            if rtl {
+                row.child(text_el).children(glyph).into_any_element()
+            } else {
+                row.children(glyph).child(text_el).into_any_element()
+            }
+        }
+        plan::WidgetDisplayMode::Full => {
+            let single_line = w.pill.primary_text.is_empty() || secondary.is_none();
+            let text_col = if single_line {
+                let line = if w.pill.primary_text.is_empty() { secondary.unwrap_or_default() } else { w.pill.primary_text.clone() };
+                v_flex()
+                    .overflow_hidden()
+                    .justify_center()
+                    .when(rtl, |d| d.items_end())
+                    .when(!rtl, |d| d.items_start())
+                    .child(
+                        div()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(m.single_size * k))
+                            .line_height(px(m.single_line * k))
+                            .text_color(pal.text().hsla())
+                            .when(m.bold_primary, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .when(rtl, |d| d.text_right())
+                            .child(SharedString::from(line)),
+                    )
+            } else {
+                v_flex()
+                    .overflow_hidden()
+                    .justify_center()
+                    .when(rtl, |d| d.items_end())
+                    .when(!rtl, |d| d.items_start())
+                    .child(
+                        div()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(m.primary_size * k))
+                            .line_height(px(m.primary_line * k))
+                            .text_color(pal.text().hsla())
+                            .when(m.bold_primary, |d| d.font_weight(FontWeight::SEMIBOLD))
+                            .when(rtl, |d| d.text_right())
+                            .child(SharedString::from(w.pill.primary_text.clone())),
+                    )
+                    .when_some(secondary, |d, sub| {
+                        d.child(
+                            div()
+                                .max_w_full()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(m.sub_size * k))
+                                .line_height(px(m.sub_line * k))
+                                .text_color(pal.text_secondary().hsla())
+                                .when(rtl, |d| d.text_right())
+                                .child(SharedString::from(sub)),
+                        )
+                    })
+            };
+            let row = base
+                .w(px(width * k))
+                .px(px(plan::WIDGET_PAD_X * k))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(plan::WIDGET_ICON_GAP * k));
+            if rtl {
+                row.child(text_col).children(glyph).into_any_element()
+            } else {
+                row.children(glyph).child(text_col).into_any_element()
+            }
+        }
+    }
+}
+
 /// Classifies a hit control index on the home right island into its menu spot.
 /// The tray overflow chevron opens the full glass menu on right-click (`for_menu = true`) since it has no right-click action of its
 /// own, while returning `None` for left double-clicks (`for_menu = false`) so rapidly toggling the overflow panel never triggers Show desktop.
+#[cfg_attr(not(test), allow(dead_code))]
 fn classify_home_hit(hit: usize, visible_tray: usize, has_chevron: bool, buttons: &[Status], for_menu: bool) -> Option<super::island_menu::Spot> {
+    classify_home_hit_with_widgets(hit, 0, visible_tray, has_chevron, buttons, 0, 0, for_menu)
+}
+
+fn classify_home_hit_with_widgets(
+    hit: usize,
+    start_count: usize,
+    visible_tray: usize,
+    has_chevron: bool,
+    buttons: &[Status],
+    before_count: usize,
+    after_count: usize,
+    for_menu: bool,
+) -> Option<super::island_menu::Spot> {
     use super::island_menu::Spot;
+    let hit = hit.checked_sub(start_count)?;
     let cells = visible_tray + usize::from(has_chevron);
+    let clock_ix = buttons.len() + before_count;
+    let bell_ix = clock_ix + 1 + after_count;
     match hit.checked_sub(cells) {
         None => (for_menu && has_chevron && hit == visible_tray).then_some(Spot::Glass),
         Some(i) if i < buttons.len() => Some(Spot::Status(buttons[i])),
-        Some(i) if i == buttons.len() => Some(Spot::Clock),
-        Some(i) if i == buttons.len() + 1 => Some(Spot::Bell),
+        Some(i) if i < clock_ix => None,
+        Some(i) if i == clock_ix => Some(Spot::Clock),
+        Some(i) if i < bell_ix => None,
+        Some(i) if i == bell_ix => Some(Spot::Bell),
         // (the "Show desktop" strip)
         Some(_) => for_menu.then_some(Spot::Glass),
     }
@@ -1573,5 +2021,42 @@ mod tests {
         assert_eq!(super::badge_text(99), "99");
         assert_eq!(super::badge_text(100), "99+");
         assert_eq!(super::badge_text(4000), "99+");
+    }
+
+    #[test]
+    fn external_widgets_shift_clock_and_bell_and_have_isolated_tip_keys() {
+        use super::{OwnTip, Status};
+        use super::super::island_menu::Spot;
+        let buttons = [Status::Network, Status::Volume];
+        assert_eq!(super::classify_home_hit_with_widgets(0, 0, 0, false, &buttons, 2, 1, true), Some(Spot::Status(Status::Network)));
+        assert_eq!(super::classify_home_hit_with_widgets(1, 0, 0, false, &buttons, 2, 1, true), Some(Spot::Status(Status::Volume)));
+        assert_eq!(super::classify_home_hit_with_widgets(2, 0, 0, false, &buttons, 2, 1, true), None);
+        assert_eq!(super::classify_home_hit_with_widgets(3, 0, 0, false, &buttons, 2, 1, true), None);
+        assert_eq!(super::classify_home_hit_with_widgets(4, 0, 0, false, &buttons, 2, 1, true), Some(Spot::Clock));
+        assert_eq!(super::classify_home_hit_with_widgets(5, 0, 0, false, &buttons, 2, 1, true), None);
+        assert_eq!(super::classify_home_hit_with_widgets(6, 0, 0, false, &buttons, 2, 1, true), Some(Spot::Bell));
+        assert_eq!(super::classify_home_hit_with_widgets(7, 0, 0, false, &buttons, 2, 1, true), Some(Spot::Glass));
+
+        // 1 leading start widget + 2 tray icons + chevron + 2 status + 1 before + clock + 1 after + bell + show desktop
+        assert_eq!(super::classify_home_hit_with_widgets(0, 1, 2, true, &buttons, 1, 1, true), None);
+        assert_eq!(super::classify_home_hit_with_widgets(1, 1, 2, true, &buttons, 1, 1, true), None);
+        assert_eq!(super::classify_home_hit_with_widgets(3, 1, 2, true, &buttons, 1, 1, true), Some(Spot::Glass));
+        assert_eq!(super::classify_home_hit_with_widgets(3, 1, 2, true, &buttons, 1, 1, false), None);
+        assert_eq!(super::classify_home_hit_with_widgets(4, 1, 2, true, &buttons, 1, 1, true), Some(Spot::Status(Status::Network)));
+        assert_eq!(super::classify_home_hit_with_widgets(5, 1, 2, true, &buttons, 1, 1, true), Some(Spot::Status(Status::Volume)));
+        assert_eq!(super::classify_home_hit_with_widgets(6, 1, 2, true, &buttons, 1, 1, true), None);
+        assert_eq!(super::classify_home_hit_with_widgets(7, 1, 2, true, &buttons, 1, 1, true), Some(Spot::Clock));
+        assert_eq!(super::classify_home_hit_with_widgets(8, 1, 2, true, &buttons, 1, 1, true), None);
+        assert_eq!(super::classify_home_hit_with_widgets(9, 1, 2, true, &buttons, 1, 1, true), Some(Spot::Bell));
+        assert_eq!(super::classify_home_hit_with_widgets(10, 1, 2, true, &buttons, 1, 1, true), Some(Spot::Glass));
+
+        let k_clock = OwnTip::Clock.key();
+        let k_bell = OwnTip::Bell.key();
+        let k_prayer = OwnTip::Widget("rustyfiles-prayer".into()).key();
+        let k_timer = OwnTip::Widget("other-timer".into()).key();
+        assert_ne!(k_prayer, k_clock);
+        assert_ne!(k_prayer, k_bell);
+        assert_ne!(k_prayer, k_timer);
+        assert_eq!(k_prayer, OwnTip::Widget("rustyfiles-prayer".into()).key());
     }
 }

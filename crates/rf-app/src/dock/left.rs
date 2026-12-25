@@ -56,6 +56,8 @@ pub struct LeftIsland {
     carry_watch: Option<gpui::Task<()>>,
     /// The release that ended a carry is not a click on the launcher it began on.
     swallow_click: bool,
+    /// Single wall-clock-aligned timer for external widgets placed on the left island.
+    widget_countdown_task: Option<gpui::Task<()>>,
 }
 
 /// A pressed launcher. `moving`: the pointer has left the place of the press, so it is a drag and no longer a click.
@@ -135,9 +137,14 @@ impl LeftIsland {
             carry: None,
             carry_watch: None,
             swallow_click: false,
+            widget_countdown_task: None,
         };
+        if mon.is_home() {
+            cx.observe_global::<super::widgets_feed::DockWidgets>(|me, cx| me.widgets_changed(cx)).detach();
+        }
         me.sync_hover_grow(cx);
         me.set_weather_source(city, location, cx);
+        me.sync_widget_timer(cx);
         me
     }
 
@@ -383,7 +390,7 @@ impl LeftIsland {
         }
     }
 
-    /// Whether `at` (the window's logical px) is the island's empty glass: not the logo, the field, the weather or a pinned launcher,
+    /// Whether `at` (the window's logical px) is the island's empty glass: not the logo, the field, the weather, an external widget or a pinned launcher,
     /// whose boxes mirror the row below (`empty.rs::left_controls`; change one, change both). Both the right click that opens the dock's
     /// menu and the left double click that shows the desktop ask this, so they agree on what "the glass" is.
     fn on_glass(&self, at: Point<Pixels>, cx: &App) -> bool {
@@ -392,14 +399,32 @@ impl LeftIsland {
         let point = ((f32::from(at.x) - ml) / k, (f32::from(at.y) - mt) / k);
         let vertical = super::host::vertical(cx);
         let point = if vertical { (point.1, point.0) } else { point };
+        let lw = self.home_left_widget_layout(cx);
+        let weather_w = if vertical {
+            self.weather.map(|_| 36.0)
+        } else {
+            self.weather.map(|o| plan::weather_width_lines(&o.text(), self.condition_text()))
+        };
+        let widgets_extra = plan::widgets_left_block_of(&lw.before_widths) + plan::widgets_left_block_of(&lw.after_widths);
         let controls = if vertical {
-            let mut c = super::empty::left_controls_secondary(Search::Button);
+            let mut c = super::empty::left_controls_with_widgets(Search::Button, &lw.before_widths, weather_w, &lw.after_widths);
             let start = self.wanted_length(cx) - plan::SIDE_PAD - pins_extra(self.pins_n) + PIN_START_GAP;
             c.extend((0..self.pins_n).map(|i| [start + i as f32 * (PIN + PIN_GAP), (rf_win::dock::layout::SIDE_HEIGHT - PIN) / 2.0, PIN, PIN]));
             c
         } else {
-            let mut c = if self.mon.is_home() { super::empty::left_controls() } else { super::empty::left_controls_secondary(self.search) };
-            c.extend(self.pin_boxes());
+            let no_left_widgets = lw.before_widths.is_empty() && lw.after_widths.is_empty();
+            let mut c = if !self.mon.is_home() {
+                super::empty::left_controls_secondary(self.search)
+            } else if no_left_widgets {
+                super::empty::left_controls()
+            } else {
+                super::empty::left_controls_with_widgets(Search::Field, &lw.before_widths, weather_w, &lw.after_widths)
+            };
+            if no_left_widgets {
+                c.extend(self.pin_boxes());
+            } else {
+                c.extend(pin_boxes_from(self.base_width() + widgets_extra, self.pins_n));
+            }
             c
         };
         super::empty::side_is_empty(self.wanted_length(cx), super::host::side_height_on(self.mon, cx), &controls, point)
@@ -414,12 +439,116 @@ impl LeftIsland {
         cx.notify();
     }
 
+    /// External Dock widgets changed (or the feature was toggled off): refresh the countdown timer,
+    /// report any width delta > 0.5 px, and redraw.
+    pub fn widgets_changed(&mut self, cx: &mut Context<Self>) {
+        self.sync_widget_timer(cx);
+        self.report_width(cx);
+        cx.notify();
+    }
+
+    /// Runs a single wall-clock-aligned timer for the earliest left-island external widget countdown tick.
+    fn sync_widget_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.mon.is_home() {
+            self.widget_countdown_task = None;
+            return;
+        }
+        let now_ms = super::widgets_feed::now_unix_ms();
+        let next_ms = super::widgets_feed::list(cx)
+            .iter()
+            .filter(|w| w.slot == rf_core::dock_widget::WidgetSlot::Left)
+            .filter_map(|w| w.pill.countdown.as_ref().and_then(|c| rf_core::dock_widget::next_countdown_tick_ms(c, now_ms)))
+            .min();
+        let Some(wait_ms) = next_ms else {
+            self.widget_countdown_task = None;
+            return;
+        };
+        let wait = Duration::from_millis(wait_ms.max(50));
+        self.widget_countdown_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |me, cx| {
+                me.sync_widget_timer(cx);
+                me.report_width(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn home_left_widget_layout(&self, cx: &App) -> LeftWidgetLayout {
+        if !self.mon.is_home() {
+            return LeftWidgetLayout::default();
+        }
+        let all: Vec<rf_core::dock_widget::ValidatedWidget> = super::widgets_feed::list(cx)
+            .into_iter()
+            .filter(|w| w.slot == rf_core::dock_widget::WidgetSlot::Left)
+            .collect();
+        if all.is_empty() {
+            return LeftWidgetLayout::default();
+        }
+        let mut before = Vec::new();
+        let mut mid = Vec::new();
+        let mut after = Vec::new();
+        for w in all {
+            match w.position {
+                rf_core::dock_widget::WidgetPosition::Start => before.push(w),
+                rf_core::dock_widget::WidgetPosition::After => after.push(w),
+                rf_core::dock_widget::WidgetPosition::Before | rf_core::dock_widget::WidgetPosition::Other => mid.push(w),
+            }
+        }
+        before.extend(mid);
+        if super::host::vertical(cx) {
+            let before_widths = vec![plan::CLOCK_H; before.len()];
+            let after_widths = vec![plan::CLOCK_H; after.len()];
+            return LeftWidgetLayout {
+                before,
+                after,
+                mode: plan::WidgetDisplayMode::Compact,
+                before_widths,
+                after_widths,
+            };
+        }
+        let now = super::widgets_feed::now_unix_secs();
+        let widths_for = |items: &[rf_core::dock_widget::ValidatedWidget], mode| -> Vec<f32> {
+            items
+                .iter()
+                .map(|w| {
+                    let sub = super::right::widget_secondary_text(w, now);
+                    plan::widget_pill_width(w, sub.as_deref(), mode)
+                })
+                .collect()
+        };
+        let before_full = widths_for(&before, plan::WidgetDisplayMode::Full);
+        let after_full = widths_for(&after, plan::WidgetDisplayMode::Full);
+        let before_compact = widths_for(&before, plan::WidgetDisplayMode::Compact);
+        let after_compact = widths_for(&after, plan::WidgetDisplayMode::Compact);
+        let full_extra = plan::widgets_left_block_of(&before_full) + plan::widgets_left_block_of(&after_full);
+        let compact_extra = plan::widgets_left_block_of(&before_compact) + plan::widgets_left_block_of(&after_compact);
+        let mode = match super::host::weather_room(cx) {
+            Some((display, right, middle)) => {
+                let left_base = self.width();
+                plan::choose_left_widget_mode(display, left_base, middle, right, full_extra, compact_extra)
+            }
+            None => plan::WidgetDisplayMode::Full,
+        };
+        let (before_widths, after_widths) = match mode {
+            plan::WidgetDisplayMode::Full => (before_full, after_full),
+            plan::WidgetDisplayMode::Compact => (before_compact, after_compact),
+            plan::WidgetDisplayMode::IconOnly => (vec![plan::BUTTON; before.len()], vec![plan::BUTTON; after.len()]),
+        };
+        LeftWidgetLayout { before, after, mode, before_widths, after_widths }
+    }
+
     fn wanted_length(&self, cx: &App) -> f32 {
-        if !super::host::vertical(cx) { return self.width(); }
+        let lw = self.home_left_widget_layout(cx);
+        let widgets_extra = plan::widgets_left_block_of(&lw.before_widths) + plan::widgets_left_block_of(&lw.after_widths);
+        if !super::host::vertical(cx) {
+            return plan::left_width_with_widgets(self.width(), &lw.before_widths, &lw.after_widths);
+        }
         let search = plan::shown_search(self.search).is_some();
         2.0 * plan::SIDE_PAD + plan::LOGO
             + if search { plan::LOGO_GAP + plan::SEARCH_BUTTON } else { 0.0 }
             + if self.weather.is_some() { plan::WEATHER_GAP + 36.0 } else { 0.0 }
+            + widgets_extra
             + pins_extra(self.pins_n)
     }
 
@@ -900,6 +1029,34 @@ impl Render for LeftIsland {
                 row
             });
 
+        let lw = self.home_left_widget_layout(cx);
+        let has_lw_before = !lw.before.is_empty();
+        let has_lw_after = !lw.after.is_empty();
+        let now_unix = if has_lw_before || has_lw_after { super::widgets_feed::now_unix_secs() } else { 0 };
+        let build_left_widgets = |items: &[rf_core::dock_widget::ValidatedWidget], widths: &[f32]| {
+            let mut row = h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .opacity(weather_alpha)
+                .when(!vertical, |d| d.ml(px(plan::WEATHER_GAP * k)))
+                .when(vertical, |d| d.flex_col().mt(px(plan::WEATHER_GAP * k)).w_full());
+            for (i, (w, pill_w)) in items.iter().zip(widths).enumerate() {
+                let id_click = w.id.clone();
+                let pill = super::right::external_widget_pill(w, *pill_w, lw.mode, vertical, now_unix, pal, k, move |cx| {
+                    super::panel::toggle_widget(&id_click, mon, cx);
+                });
+                row = row.child(
+                    div()
+                        .when(!vertical, |d| d.ml(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k)))
+                        .when(vertical, |d| d.mt(px(if i == 0 { 0.0 } else { plan::RIGHT_GAP } * k)).w_full())
+                        .child(pill),
+                );
+            }
+            row
+        };
+        let widgets_before_row = has_lw_before.then(|| build_left_widgets(&lw.before, &lw.before_widths));
+        let widgets_after_row = has_lw_after.then(|| build_left_widgets(&lw.after, &lw.after_widths));
+
         // the New Year's snow on the island's glass (seasonal.rs; the box is exactly the glass), none while the merged bar has it
         let snow = (grown.is_none() && crate::seasonal::on_dock(cx) && !self.glass.borrow().merged() && !super::snow_strip::covers(self.mon, cx))
             .then(|| crate::seasonal::snow_cap(None, rf_win::dock::layout::radius() * k, pal.mix < 0.5));
@@ -918,7 +1075,39 @@ impl Render for LeftIsland {
             // the desktop, or the Start panel, whose classic apps are dragged as their shortcut files). The island lights up under it.
             .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(drop_fill).rounded(px(rf_win::dock::layout::radius() * k)))
             .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| super::own_pins::pin_left_paths(paths.paths().to_vec(), cx)))
-            .child(h_flex().size_full().when(!vertical, |d| d.px(px(plan::SIDE_PAD * k))).when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k))).items_center().when(show_logo, |d| d.child(logo)).children(search).children(weather).children(launchers))
+            .child(
+                h_flex()
+                    .size_full()
+                    .when(!vertical, |d| d.px(px(plan::SIDE_PAD * k)))
+                    .when(vertical, |d| d.flex_col().py(px(plan::SIDE_PAD * k)))
+                    .items_center()
+                    .when(show_logo, |d| d.child(logo))
+                    .children(search)
+                    .children(widgets_before_row)
+                    .children(weather)
+                    .children(widgets_after_row)
+                    .children(launchers),
+            )
+    }
+}
+
+struct LeftWidgetLayout {
+    before: Vec<rf_core::dock_widget::ValidatedWidget>,
+    after: Vec<rf_core::dock_widget::ValidatedWidget>,
+    mode: plan::WidgetDisplayMode,
+    before_widths: Vec<f32>,
+    after_widths: Vec<f32>,
+}
+
+impl Default for LeftWidgetLayout {
+    fn default() -> Self {
+        Self {
+            before: Vec::new(),
+            after: Vec::new(),
+            mode: plan::WidgetDisplayMode::Full,
+            before_widths: Vec::new(),
+            after_widths: Vec::new(),
+        }
     }
 }
 

@@ -2329,6 +2329,9 @@ pub struct Settings {
     /// A thin "Show desktop" strip at the right end of the primary monitor's right island, after the bell, as on Windows' taskbar (off;
     /// issue 127).
     pub dock_show_desktop: bool,
+    /// Allow out-of-process add-ons to publish declarative widgets on the Dock islands via
+    /// `<addons_root>/dock-widgets/*.json` (off by default; no watcher runs while off; issue 3863).
+    pub dock_external_widgets: bool,
     /// Task Manager from the Dock (the menu of a right click on an island's empty glass, Start) is the HyperTask add-on when it is
     /// installed, not Windows' own (off; issue 1096).
     pub dock_hypertask: bool,
@@ -3176,6 +3179,7 @@ impl Default for Settings {
             dock_icon_shadow: false,
             dock_performance: false,
             dock_show_desktop: false,
+            dock_external_widgets: false,
             dock_hypertask: false,
             hypertask_key: false,
             hypersnip_snip: true,

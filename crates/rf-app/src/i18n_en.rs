@@ -4296,6 +4296,9 @@ pub const EN: &[(&str, &str)] = &[
     // Auto-jump to active rustyfiles folder when Open / Save dialog opens (issue 5544)
     ("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın", "Start Open / Save dialogs in the active rustyfiles folder"),
     ("Açıkken, çağıran program kendi klasörünü belirtmediyse pencere son etkin rustyfiles sekmesinin klasöründe açılır. Kaydet pencerelerindeki dosya adı korunur.", "When on, dialogs open in the last active rustyfiles tab's folder unless the calling app explicitly chose a folder. Pre-filled file names in Save dialogs are preserved."),
+    // Declarative external Dock widgets (off by default; issue 3863)
+    ("Harici Dock bileşenleri", "External Dock widgets"),
+    ("Eklentilerin Dock adalarında canlı bileşenler göstermesine izin verir. Kapalıyken hiçbir izleyici çalışmaz.", "Allows add-ons to show live widgets on the Dock islands. When off, no watcher runs."),
 ];
 
 

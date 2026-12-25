@@ -61,6 +61,12 @@ pub use tray_panel::{OVERFLOW, overflow_rect, toggle_overflow, toggle_overflow_f
 #[path = "eject_panel.rs"]
 mod eject_panel;
 pub use eject_panel::{EJECT, toggle_eject};
+// The external widgets' flyout panel (its slot and hooks are in `widget_panel.rs`, a child module for the same reason).
+#[path = "widget_panel.rs"]
+mod widget_panel;
+#[cfg(test)]
+pub use widget_panel::WIDGET;
+pub use widget_panel::{WIDGET_LEFT, close_widget_if_open, toggle_widget};
 
 /// The Start panel's size when the screen has the room, logical px (642 x 720; `StartHooks::size` shortens it to the room above the
 /// island).
@@ -1166,13 +1172,13 @@ pub fn shutdown(cx: &mut App) {
 
 #[cfg(test)]
 mod expanded_panel_tests {
-    use super::{CALENDAR, EJECT, NOTIFICATIONS, OVERFLOW, PanelId, Rect, Side, grown_content};
+    use super::{CALENDAR, EJECT, NOTIFICATIONS, OVERFLOW, PanelId, Rect, Side, WIDGET, grown_content};
 
     #[test]
     fn expanded_right_panels_fill_each_monitor_and_tray_overflow_keeps_its_grid() {
         for (left, glass_width, scale) in [(0, 1116, 2.0_f32), (-700, 680, 1.25_f32)] {
             let glass = Rect::from_xywh(left, 120, glass_width, 540);
-            for (panel_id, preferred_width) in [(CALENDAR, 340.0), (NOTIFICATIONS, 380.0), (PanelId::CONTROL_CENTRE, 360.0), (EJECT, 300.0)] {
+            for (panel_id, preferred_width) in [(CALENDAR, 340.0), (NOTIFICATIONS, 380.0), (PanelId::CONTROL_CENTRE, 360.0), (EJECT, 300.0), (WIDGET, 320.0)] {
                 let width = (preferred_width * scale).round() as i32;
                 let panel = Rect::from_xywh(glass.right - width, 130, width, 410);
                 assert_eq!(grown_content(panel_id, glass, panel, Side::Right), Rect::from_xywh(left, 130, glass_width, 410));

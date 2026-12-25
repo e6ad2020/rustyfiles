@@ -740,6 +740,16 @@ pub fn weather_room(cx: &App) -> Option<(f32, f32, f32)> {
     Some((geo.area_width as f32 / su, home.widths.right, home.widths.middle * (geo.unit / su)))
 }
 
+/// The room the home dock's right island has for external widgets (dock units): the display's width, the left island's width, and
+/// the middle island's width (in the side islands' units, matching [`weather_room`]).
+pub fn widget_room(cx: &App) -> Option<(f32, f32, f32)> {
+    let host = cx.try_global::<Host>()?;
+    let home = host.home();
+    let geo = home.geo?;
+    let su = geo.side_unit.max(0.01);
+    Some((geo.area_width as f32 / su, home.widths.left, home.widths.middle * (geo.unit / su)))
+}
+
 /// An island's window on the home monitor: for the tray strip, which takes the keyboard for the home dock's right island.
 pub fn home_island_window(kind: Kind, cx: &App) -> Option<(AnyWindowHandle, isize)> {
     cx.try_global::<Host>()?.home().placed_of(kind).map(|p| (p.handle, p.hwnd))
@@ -2966,6 +2976,17 @@ fn apply_reloaded(fresh: Option<Settings>, stamp: Option<SystemTime>, cx: &mut A
     super::corners::refresh(cx);
     super::gaps::on_settings(cx);
     super::bin_feed::on_settings(cx);
+    if super::widgets_feed::on_settings(cx) {
+        super::panel::close_widget_if_open(cx);
+        for right in right_islands(cx) {
+            right.update(cx, |v, cx| v.widgets_changed(cx));
+        }
+        for left in left_islands(cx) {
+            left.update(cx, |v, cx| v.widgets_changed(cx));
+        }
+    } else if !cx.try_global::<Settings>().is_some_and(|s| s.dock_external_widgets) {
+        super::panel::close_widget_if_open(cx);
+    }
     super::band_backdrop::on_settings(cx);
     super::hyperisland::on_settings(cx);
     if repaint {
@@ -3061,6 +3082,7 @@ pub fn shutdown(cx: &mut App) {
     super::corners::stop(cx);
     super::gaps::stop(cx);
     super::bin_feed::stop(cx);
+    super::widgets_feed::stop(cx);
     super::band_backdrop::stop(cx);
     super::hyperisland::stop(cx);
     let mut host = cx.remove_global::<Host>();
@@ -3310,6 +3332,8 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
     super::hyperisland::on_settings(cx);
     // the Recycle Bin's icon follows the bin (nothing runs while the bin is hidden)
     super::bin_feed::on_settings(cx);
+    // external declarative Dock widgets (nothing runs while the setting is off)
+    super::widgets_feed::on_settings(cx);
     // the thin dock first so `ThinHost` is ready before `band_backdrop::start` reads its state (issue 1065)
     super::thin::start(cx);
     // the full-edge backdrop strip behind the Dock (nothing runs while the setting is off)

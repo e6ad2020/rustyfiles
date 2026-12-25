@@ -525,7 +525,7 @@ fn source_rect(src: Source, cx: &App) -> Option<Rect> {
     let (glass, unit) = glass_and_unit(cx)?;
     let edge = host::dock_edge(cx);
     let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
-    let glass = axes(glass);
+    let glass = shifted_glass(axes(glass), unit);
     match src {
         Source::Strip(j) => (j < st.lay.visible.len()).then(|| axes(ts::cell_rect(glass, unit, j))),
         Source::Chevron => st.lay.chevron.then(|| axes(ts::chevron_rect(glass, unit, st.lay.visible.len()))),
@@ -574,6 +574,21 @@ impl RectMemo {
 
 thread_local! {
     static SENT: RefCell<RectMemo> = RefCell::new(RectMemo::default());
+    static START_OFFSET: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Records the width (dock units) of leading external widgets placed before the tray strip on the
+/// right island, avoiding a re-entrant entity read during render.
+pub(super) fn set_start_offset(offset: f32) {
+    START_OFFSET.with(|s| s.set(offset.max(0.0)));
+}
+
+fn shifted_glass(glass: Rect, unit: f32) -> Rect {
+    let off = START_OFFSET.with(std::cell::Cell::get);
+    if off <= 0.0 {
+        return glass;
+    }
+    Rect { left: glass.left + rf_win::dock::layout::px(off, unit), ..glass }
 }
 
 /// Tells the tray host where the icons are: the cells of the strip, and for an icon in the overflow its cell while the panel is open and
@@ -584,7 +599,7 @@ pub fn report_rects(cx: &App) {
     let Some((glass, unit)) = glass_and_unit(cx) else { return };
     let edge = host::dock_edge(cx);
     let axes = |r| rf_win::dock::layout::edge_axes(r, edge);
-    let glass = axes(glass);
+    let glass = shifted_glass(axes(glass), unit);
     let mut rects: Vec<(IconKey, Rect)> = Vec::with_capacity(snap.icons.len());
     for (j, &i) in st.lay.visible.iter().enumerate() {
         rects.push((snap.icons[i].key, axes(ts::cell_rect(glass, unit, j))));
@@ -1032,9 +1047,9 @@ fn drop_target_at(cursor: (i32, i32), cx: &App) -> Option<DropTarget> {
         if overflow_rect(cx).is_some_and(|r| r.contains(cursor.0, cursor.1)) {
             return Some(ts::drop_target(&Geometry { glass: Rect::new(0, 0, 0, 0), scale: unit, visible: st.lay.visible.len(), chevron: false, overflow: overflow_rect(cx) }, cursor));
         }
-        return Some(ts::drop_target(&Geometry { glass: rf_win::dock::layout::edge_axes(glass, edge), scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: None }, (cursor.1, cursor.0)));
+        return Some(ts::drop_target(&Geometry { glass: shifted_glass(rf_win::dock::layout::edge_axes(glass, edge), unit), scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: None }, (cursor.1, cursor.0)));
     }
-    Some(ts::drop_target(&Geometry { glass, scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: overflow_rect(cx) }, cursor))
+    Some(ts::drop_target(&Geometry { glass: shifted_glass(glass, unit), scale: unit, visible: st.lay.visible.len(), chevron: st.lay.chevron, overflow: overflow_rect(cx) }, cursor))
 }
 
 /// A dragged icon was let go on `target`: the order changes (and is written) when that moves something.

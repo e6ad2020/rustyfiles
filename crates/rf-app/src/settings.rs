@@ -1489,6 +1489,16 @@ dock_own_notifications = 3
 ").unwrap().dock_language_hint, "a wrong value: off");
     }
 
+    /// External Dock widgets watch `<addons_root>/dock-widgets`: off by default and for older files, and a wrong value stays off.
+    #[test]
+    fn external_dock_widgets_are_off_unless_asked_for() {
+        assert!(!Settings::default().dock_external_widgets);
+        assert!(!Settings::parse_lenient("theme = \"dark\"\n").unwrap().dock_external_widgets, "a file from before it: off");
+        let on = Settings { dock_external_widgets: true, ..Default::default() };
+        assert!(Settings::parse_lenient(&toml::to_string_pretty(&on).unwrap()).unwrap().dock_external_widgets);
+        assert!(!Settings::parse_lenient("dock_external_widgets = \"yes\"\n").unwrap().dock_external_widgets, "a wrong value: off");
+    }
+
     /// The weather from the PC's position is a mode nobody gets without asking: off by default, off for a file from before it, and a
     /// wrong value costs nothing.
     #[test]
