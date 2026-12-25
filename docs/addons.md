@@ -125,6 +125,117 @@ rf-glass = { git = "https://github.com/gelenmedya/rustyfiles", rev = "<a commit 
 values (`frost`, `tint`, `refraction`, `saturation`) for all of them; `surface` is the strength of your own wash over the glass, as rustyfiles' windows lay `colors.window` and `colors.content` over it. When the glass cannot start
 (no graphics card for it, an old Windows), fall back to Acrylic, as rustyfiles does.
 
+## Dock widgets
+
+When the user turns on **Settings › Dock › External Dock widgets** (off by default; no watcher runs while it is off), an add-on
+can show a live pill on the Dock and an optional HyperGlass flyout panel without injecting code into rustyfiles or the Windows
+taskbar.
+
+Write one small JSON file per widget to `<add-ons folder>\dock-widgets\<id>.json` (the same add-ons folder that holds
+`look.json`). Write it to a temporary file first (`*.tmp`) and rename it into place so rustyfiles never reads half a file;
+non-`.json` and `*.tmp` files are ignored. Delete the file when your program exits.
+
+```json
+{
+  "version": 1,
+  "id": "myaddon",
+  "pid": 1234,
+  "pid_start_unix_ms": 1798000000000,
+  "updated_at_unix": 1798000060,
+  "ttl_secs": 120,
+  "title": "My Widget",
+  "dir": "auto",
+  "slot": "right",
+  "position": "start",
+  "order": 100,
+  "pill": {
+    "icon": "clock",
+    "icon_tint": "default",
+    "primary_text": "Next 15:18",
+    "countdown": {
+      "target_unix": 1798003660,
+      "prefix": "in ",
+      "expired_text": "Now",
+      "show_seconds_under_secs": 60,
+      "format": "hm",
+      "unit_h": "h",
+      "unit_m": "m",
+      "unit_s": "s"
+    },
+    "min_width_units": 98,
+    "tooltip": "Next event at 15:18",
+    "text_size": "normal"
+  },
+  "panel": {
+    "header": "My Widget",
+    "subtitle": "Local data",
+    "countdown_label": "Remaining",
+    "countdown_target_unix": 1798003660,
+    "rows": [
+      { "label": "First", "value": "12:00", "state": "passed" },
+      { "label": "Next", "value": "15:18", "state": "next", "badge": "Next" }
+    ],
+    "footer_action": { "label": "Open Settings", "action": "open_settings" },
+    "text_size": "normal"
+  }
+}
+```
+
+### Top-level fields
+
+| Field | What it is |
+|---|---|
+| `version` | Must be `1`. Unknown fields and future enum values are ignored so `v1` stays additive. |
+| `id` | Widget id, matching the filename stem (`<id>.json`). 1–32 ASCII characters, starting with `[a-z0-9]` followed by `[a-z0-9_-]`. |
+| `pid` | Non-zero process id of your running program. rustyfiles drops the widget once the process exits. |
+| `pid_start_unix_ms` | Process start time in Unix milliseconds, used with `pid` to prevent PID-reuse collisions. |
+| `updated_at_unix` | Unix timestamp (seconds) of this write. Refresh before `ttl_secs` expires; timestamps more than 60 s in the future are rejected. |
+| `ttl_secs` | Optional lifetime in seconds (default `120`, clamped to `15..=300`). |
+| `title` | Fallback tooltip and header text (up to 48 characters). |
+| `dir` | Optional text direction: `auto` (default; detects RTL characters), `ltr` or `rtl`. |
+| `slot` | Optional Dock island: `right` (default) or `left`. |
+| `position` | Optional placement inside the island: `start` (leading edge of the right island before tray/status icons, or after search on the left island), `before` (default; before clock/weather) or `after` (after clock/weather). |
+| `order` | Optional sort key (default `100`); ties break by `id`. |
+
+### `pill` fields
+
+| Field | What it is |
+|---|---|
+| `icon` | Optional icon from the closed allowlist below, or `null` / `"none"` to hide the icon. Unknown names fall back to `puzzle`. |
+| `icon_tint` | Optional tint: `default`, `accent` or `muted`. |
+| `primary_text` | First line (up to 24 characters). May be empty when `countdown` is set for a single-line timer pill. |
+| `secondary_text` | Optional static second line (up to 24 characters). Overridden when `countdown` is set. |
+| `countdown` | Optional local countdown drawn by rustyfiles without wakeups from your process: `target_unix`, optional `prefix`, `expired_text` (default `"Now"`), `show_seconds_under_secs` (clamped to `0..=3600`), `format` (`hm` or `colon`), and optional `unit_h` / `unit_m` / `unit_s`. |
+| `min_width_units` | Optional minimum width in Dock units (clamped to `32..=220`) to keep the pill width steady as digits change. |
+| `tooltip` | Optional hover tooltip (up to 160 characters). |
+| `text_size` | Optional text scale: `normal` (default), `large` or `xlarge`. |
+
+Allowed `icon` names: `moon`, `sun`, `sunset`, `sun-moon`, `cloud-sun`, `cloud-moon`, `clock`, `timer`, `bell`, `bell-off`,
+`calendar`, `calendar-clock`, `sparkles`, `star`, `puzzle`.
+
+### `panel` fields
+
+| Field | What it is |
+|---|---|
+| `header` | Panel title (up to 48 characters). |
+| `subtitle` | Optional subtitle (up to 80 characters). |
+| `countdown_label` | Optional label above the live `HH:MM:SS` countdown box (up to 48 characters). |
+| `countdown_target_unix` | Optional Unix timestamp (seconds) for the live countdown; the 1-second timer runs only while the panel is open. |
+| `rows` | Up to 16 rows: `{ "label", "value", "state", "badge" }`. `state` is `normal`, `passed`, `current`, `next` or `muted`; `badge` is optional (up to 16 characters). |
+| `footer_action` | Optional button: `{ "label", "action" }`. `action` must be `"open_settings"` or `"custom:<slug>"` (`[a-z0-9_-]{1,32}`); anything else is dropped. |
+| `text_size` | Optional text scale: `normal` (default), `large` or `xlarge`. |
+
+### Limits and safety
+
+- Each file must be at most 16 KiB; at most 4 live widgets are shown at once and each panel shows at most 16 rows.
+- Control characters and bidi-spoofing override/isolate characters (`U+202A..=U+202E`, `U+2066..=U+2069`) are stripped while
+  normal Arabic/Hebrew text and `LRM`/`RLM`/`ALM` marks are preserved.
+- Payloads can never carry executable paths, shell commands or arbitrary arguments. Clicking `footer_action` runs off the UI
+  thread against the installed add-on binary registered for `<id>` with `--theme`, `--lang`, `RUSTYFILES_LOOK`, and either
+  `--settings` or `--dock-action <slug>`.
+- During local development with `RUSTYFILES_CONFIG_DIR` or `RUSTYFILES_WIDGET_DEV_DIR` set, rustyfiles may also resolve a live
+  same-user widget process whose executable sits inside that directory.
+
 ## The list entry
 
 The list is [`addons.json`](../addons.json) at the top of this repository. Add one entry at its end and change nothing else:
