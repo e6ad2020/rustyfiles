@@ -1,15 +1,17 @@
-//! Process liveness, PID-reuse, same-user SID, and allowed-root executable checks
+//! Process liveness, PID-reuse, same-user SID, and installed-executable identity checks
 //! for external Dock widgets (`<addons_root>/dock-widgets/<id>.json`).
 //!
 //! WHY: widget JSON files are untrusted local state. A widget must disappear promptly
 //! when its process exits or crashes, a recycled PID must never impersonate a dead widget,
-//! and a local dev click-action must only launch a live same-user binary sitting strictly
-//! inside an allowlisted directory.
+//! and another local process must never spoof an installed add-on's widget or button label.
 
-use std::path::{Component, Path, PathBuf};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::Security::TOKEN_QUERY;
+use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, GetFileInformationByHandle};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -36,30 +38,41 @@ pub fn start_time_matches(expected_ms: i64, actual_ms: i64) -> bool {
     expected_ms > 0 && actual_ms > 0 && expected_ms.abs_diff(actual_ms) <= START_TIME_TOLERANCE_MS as u64
 }
 
-/// True when `exe` sits strictly below at least one directory in `allowed_roots`.
-/// Uses component-wise comparison so sibling prefixes (`C:\addons-evil\a.exe` vs `C:\addons`)
-/// and parent-traversal components (`..`) are rejected.
-pub fn path_within_allowed_roots(exe: &Path, allowed_roots: &[PathBuf]) -> bool {
-    let Some(exe_parts) = path_components(exe) else { return false };
-    allowed_roots.iter().any(|root| {
-        let Some(root_parts) = path_components(root) else { return false };
-        if root_parts.is_empty() || exe_parts.len() <= root_parts.len() {
-            return false;
-        }
-        root_parts.iter().zip(exe_parts.iter()).all(|(r, e)| r.eq_ignore_ascii_case(e))
-    })
+/// Case-insensitive comparison for canonicalized Windows paths.
+pub(crate) fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
 }
 
-fn path_components(path: &Path) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::ParentDir => return None,
-            Component::CurDir => continue,
-            other => out.push(other.as_os_str().to_string_lossy().to_string()),
-        }
+/// Returns `(volume_serial, file_index_high, file_index_low)` for a regular file,
+/// following symlinks/junctions so aliases resolve to the underlying target.
+fn file_identity(path: &Path) -> Option<(u32, u32, u32)> {
+    // Metadata-only open (`access_mode(0)`) with full sharing works on running executables.
+    let f = std::fs::OpenOptions::new().access_mode(0).share_mode(7).open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `f` owns a valid open file handle for the duration of the call.
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return None;
     }
-    Some(out)
+    Some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
+/// Checks that `actual_exe` and `expected_exe` resolve to the exact same file on disk
+/// (matching both canonicalized path and volume/file index so symlinks, junctions,
+/// 8.3 short paths, and `..` segments cannot spoof it).
+fn same_file_on_disk(actual_exe: &Path, expected_exe: &Path) -> bool {
+    let Ok(canon_actual) = std::fs::canonicalize(actual_exe) else { return false };
+    let Ok(canon_expected) = std::fs::canonicalize(expected_exe) else { return false };
+    if !canon_actual.is_file() || !canon_expected.is_file() {
+        return false;
+    }
+    if !same_canonical_path(&canon_actual, &canon_expected) {
+        return false;
+    }
+    matches!((file_identity(&canon_actual), file_identity(&canon_expected)), (Some(a), Some(b)) if a == b)
 }
 
 /// Start time (Unix ms) of the current process, for self-checks and tests.
@@ -72,68 +85,55 @@ pub fn current_process_start_ms() -> Option<i64> {
     filetime_to_unix_ms(created.dwLowDateTime, created.dwHighDateTime)
 }
 
-/// Opens `pid` once and verifies it is still running, matches `expected_start_ms`,
-/// and belongs to the signed-in user's SID (avoiding handle-reopen TOCTOU races).
-/// Returns `Some(image_path)` when verified; `None` if exited, mismatched, or inaccessible.
-fn inspect_live_same_user_process(pid: u32, expected_start_ms: i64, want_image: bool) -> Option<Option<PathBuf>> {
-    if pid == 0 || expected_start_ms <= 0 {
-        return None;
+/// Returns true only when `pid` is still active, started at `expected_start_ms` (±500 ms),
+/// runs under the current user's SID, and its process image refers to the exact same file
+/// on disk as `expected_exe`. All process checks run against the same opened handle to
+/// avoid handle-reopen TOCTOU races. Call off the UI thread.
+pub fn process_matches_exe(pid: u32, expected_start_ms: i64, expected_exe: &Path) -> bool {
+    if pid == 0 || expected_start_ms <= 0 || expected_exe.as_os_str().is_empty() {
+        return false;
     }
-    let my_sid = crate::dock::startuser::current_sid()?;
+    let Some(my_sid) = crate::dock::startuser::current_sid() else { return false };
     // SAFETY: handle is always closed before returning on every path.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let result = (|| {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let matched = (|| {
             let mut code = 0u32;
             if GetExitCodeProcess(handle, &mut code).is_err() || code != STILL_ACTIVE {
-                return None;
+                return false;
             }
             let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
-            GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).ok()?;
-            let actual_start_ms = filetime_to_unix_ms(created.dwLowDateTime, created.dwHighDateTime)?;
+            if GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_err() {
+                return false;
+            }
+            let Some(actual_start_ms) = filetime_to_unix_ms(created.dwLowDateTime, created.dwHighDateTime) else {
+                return false;
+            };
             if !start_time_matches(expected_start_ms, actual_start_ms) {
-                return None;
+                return false;
             }
             let mut token = HANDLE::default();
-            OpenProcessToken(handle, TOKEN_QUERY, &mut token).ok()?;
+            if OpenProcessToken(handle, TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
             let their_sid = crate::dock::startuser::sid_of_token(token);
             let _ = CloseHandle(token);
             if !their_sid.is_some_and(|s| s.eq_ignore_ascii_case(&my_sid)) {
-                return None;
-            }
-            if !want_image {
-                return Some(None);
+                return false;
             }
             let mut buf = [0u16; 1024];
             let mut len = buf.len() as u32;
-            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()?;
-            Some(Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))))
+            if QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_err() {
+                return false;
+            }
+            let actual_exe = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+            same_file_on_disk(&actual_exe, expected_exe)
         })();
         let _ = CloseHandle(handle);
-        result
+        matched
     }
-}
-
-/// Returns true only when `pid` is still active, started at `expected_start_ms` (±500 ms),
-/// and runs under the current user's SID. Call off the UI thread.
-pub fn process_alive_same_user(pid: u32, expected_start_ms: i64) -> bool {
-    inspect_live_same_user_process(pid, expected_start_ms, false).is_some()
-}
-
-/// Local dev fallback for resolving a widget action's executable from its live PID.
-/// Returns the canonicalized path only when the process passes [`process_alive_same_user`],
-/// the image is a real file, and it resides strictly inside one of `allowed_roots`.
-pub fn dev_exe_of_pid(pid: u32, expected_start_ms: i64, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
-    if allowed_roots.is_empty() {
-        return None;
-    }
-    let raw_exe = inspect_live_same_user_process(pid, expected_start_ms, true)??;
-    let canon_exe = std::fs::canonicalize(&raw_exe).ok()?;
-    if !canon_exe.is_file() {
-        return None;
-    }
-    let canon_roots: Vec<PathBuf> = allowed_roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).collect();
-    path_within_allowed_roots(&canon_exe, &canon_roots).then_some(canon_exe)
 }
 
 #[cfg(test)]
@@ -167,15 +167,28 @@ mod tests {
     }
 
     #[test]
-    fn validates_executable_strictly_inside_allowed_roots() {
-        let roots = vec![PathBuf::from(r"C:\Users\me\AppData\Local\rustyfiles-addons")];
-        assert!(path_within_allowed_roots(Path::new(r"C:\Users\me\AppData\Local\rustyfiles-addons\prayer\0.1.0\prayer.exe"), &roots));
-        assert!(path_within_allowed_roots(Path::new(r"c:\users\me\appdata\local\rustyfiles-addons\prayer.exe"), &roots));
+    fn compares_canonical_paths_case_insensitively() {
+        let a = Path::new(r"\\?\C:\Users\Me\AppData\Local\rustyfiles-addons\prayer\0.1.0\prayer.exe");
+        let b = Path::new(r"\\?\c:\users\me\appdata\local\rustyfiles-addons\prayer\0.1.0\PRAYER.EXE");
+        let c = Path::new(r"\\?\C:\Users\Me\AppData\Local\rustyfiles-addons\other\0.1.0\prayer.exe");
+        assert!(same_canonical_path(a, b));
+        assert!(!same_canonical_path(a, c));
+        assert!(!same_canonical_path(Path::new(""), Path::new("")));
+    }
 
-        // Reject root itself, sibling prefix spoofing, and parent traversal.
-        assert!(!path_within_allowed_roots(Path::new(r"C:\Users\me\AppData\Local\rustyfiles-addons"), &roots));
-        assert!(!path_within_allowed_roots(Path::new(r"C:\Users\me\AppData\Local\rustyfiles-addons-evil\prayer.exe"), &roots));
-        assert!(!path_within_allowed_roots(Path::new(r"C:\Users\me\AppData\Local\rustyfiles-addons\..\evil.exe"), &roots));
-        assert!(!path_within_allowed_roots(Path::new(r"C:\Windows\System32\cmd.exe"), &roots));
+    #[test]
+    fn verifies_current_process_against_own_exe_and_rejects_mismatch() {
+        let pid = std::process::id();
+        let start = current_process_start_ms().expect("current process start time");
+        let self_exe = std::env::current_exe().expect("current exe");
+        assert!(process_matches_exe(pid, start, &self_exe));
+
+        let other_file = std::env::temp_dir().join(format!("rf-widget-proc-other-{pid}.tmp"));
+        std::fs::write(&other_file, b"not-the-exe").unwrap();
+        assert!(!process_matches_exe(pid, start, &other_file));
+        let _ = std::fs::remove_file(&other_file);
+
+        assert!(!process_matches_exe(pid, start + 5_000, &self_exe));
+        assert!(!process_matches_exe(0, start, &self_exe));
     }
 }

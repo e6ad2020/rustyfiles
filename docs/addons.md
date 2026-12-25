@@ -187,7 +187,7 @@ non-`.json` and `*.tmp` files are ignored. Delete the file when your program exi
 |---|---|
 | `version` | Must be `1`. Unknown fields and future enum values are ignored so `v1` stays additive. |
 | `id` | Widget id, matching the filename stem (`<id>.json`). 1–32 ASCII characters, starting with `[a-z0-9]` followed by `[a-z0-9_-]`. |
-| `pid` | Non-zero process id of your running program. rustyfiles drops the widget once the process exits. |
+| `pid` | Non-zero process id of your running program. It must be running the installed add-on executable for `<id>`, and rustyfiles drops the widget once the process exits. |
 | `pid_start_unix_ms` | Process start time in Unix milliseconds, used with `pid` to prevent PID-reuse collisions. |
 | `updated_at_unix` | Unix timestamp (seconds) of this write. Refresh before `ttl_secs` expires; timestamps more than 60 s in the future are rejected. |
 | `ttl_secs` | Optional lifetime in seconds (default `120`, clamped to `15..=300`). |
@@ -227,14 +227,15 @@ Allowed `icon` names: `moon`, `sun`, `sunset`, `sun-moon`, `cloud-sun`, `cloud-m
 
 ### Limits and safety
 
+- `<id>.json` is accepted **only** when `<id>` is installed as an add-on (`<add-ons folder>\<id>\installed.json`) and the live
+  same-user process `pid` (matching `pid_start_unix_ms`) is running that installed add-on's exact executable on disk (checked via
+  canonical path and file volume/index so symlinks, junctions, and 8.3 short names cannot spoof another add-on's widget or button label).
 - Each file must be at most 16 KiB; at most 4 live widgets are shown at once and each panel shows at most 16 rows.
 - Control characters and bidi-spoofing override/isolate characters (`U+202A..=U+202E`, `U+2066..=U+2069`) are stripped while
   normal Arabic/Hebrew text and `LRM`/`RLM`/`ALM` marks are preserved.
 - Payloads can never carry executable paths, shell commands or arbitrary arguments. Clicking `footer_action` runs off the UI
-  thread against the installed add-on binary registered for `<id>` with `--theme`, `--lang`, `RUSTYFILES_LOOK`, and either
-  `--settings` or `--dock-action <slug>`.
-- During local development with `RUSTYFILES_CONFIG_DIR` or `RUSTYFILES_WIDGET_DEV_DIR` set, rustyfiles may also resolve a live
-  same-user widget process whose executable sits inside that directory.
+  thread strictly against the installed add-on binary registered for `<id>` with `--theme`, `--lang`, `RUSTYFILES_LOOK`, and
+  either `--settings` or `--dock-action <slug>`.
 
 ## The list entry
 

@@ -108,10 +108,16 @@ fn is_transient_share_error(e: &std::io::Error) -> bool {
         || matches!(e.raw_os_error(), Some(32 | 33))
 }
 
-/// Scans `dir` for regular non-symlink `<id>.json` widget files, validates each against
-/// schema v1 and TTL, verifies the owning process via `alive`, sorts deterministically,
+/// Scans `dir` for regular non-symlink `<id>.json` widget files, requires `<id>` to resolve to an
+/// installed add-on via `resolve_exe`, validates each against schema v1 and TTL, verifies the
+/// owning process matches that exact executable via `verify_proc`, sorts deterministically,
 /// and caps at `dock_widget::MAX_WIDGETS`. Never call on the UI thread.
-pub(crate) fn scan_widgets_dir(dir: &Path, now_unix: i64, alive: impl Fn(u32, i64) -> bool) -> Vec<ValidatedWidget> {
+pub(crate) fn scan_widgets_dir(
+    dir: &Path,
+    now_unix: i64,
+    resolve_exe: impl Fn(&str) -> Option<PathBuf>,
+    verify_proc: impl Fn(u32, i64, &Path) -> bool,
+) -> Vec<ValidatedWidget> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -123,6 +129,10 @@ pub(crate) fn scan_widgets_dir(dir: &Path, now_unix: i64, alive: impl Fn(u32, i6
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else { continue };
         let Some(stem) = widget_id_from_name(name_str) else { continue };
+        let Some(expected_exe) = resolve_exe(stem) else {
+            log::debug!("dock: skipping widget {name_str}: add-on {stem} is not installed");
+            continue;
+        };
         let path = entry.path();
         let Some(bytes) = read_bounded_retry(&path, MAX_PAYLOAD_BYTES + 1) else { continue };
         let widget = match dock_widget::validate_widget(stem, &bytes, now_unix) {
@@ -132,8 +142,8 @@ pub(crate) fn scan_widgets_dir(dir: &Path, now_unix: i64, alive: impl Fn(u32, i6
                 continue;
             }
         };
-        if !alive(widget.pid, widget.pid_start_unix_ms) {
-            log::debug!("dock: widget {stem} pid {} is no longer running", widget.pid);
+        if !verify_proc(widget.pid, widget.pid_start_unix_ms, &expected_exe) {
+            log::debug!("dock: widget {stem} pid {} does not match installed add-on {}", widget.pid, expected_exe.display());
             continue;
         }
         out.push(widget);
@@ -192,7 +202,12 @@ pub(super) fn start(cx: &mut App) {
             let widgets = cx
                 .background_executor()
                 .spawn(async move {
-                    scan_widgets_dir(&scan_dir, now_unix_secs(), rf_win::dock::widget_proc::process_alive_same_user)
+                    scan_widgets_dir(
+                        &scan_dir,
+                        now_unix_secs(),
+                        crate::addons::program,
+                        rf_win::dock::widget_proc::process_matches_exe,
+                    )
                 })
                 .await;
             cx.update(|cx| {
@@ -232,6 +247,8 @@ pub(super) fn on_settings(cx: &mut App) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     // Explicit imports: `use super::*` brings in `gpui::test`, which shadows the built-in `#[test]` attribute.
     use super::{MAX_PAYLOAD_BYTES, is_widget_json_name, scan_widgets_dir, should_process_changes};
     use rf_win::watch::Changes;
@@ -289,6 +306,8 @@ mod tests {
             std::fs::write(dir.join(format!("{id}.json")), body).unwrap();
         };
 
+        write_w("w-uninstalled", 10, now, 0);
+        write_w("w-spoofed", 10, now, 0);
         write_w("w-dead", 99, now, 1);
         write_w("w-expired", 10, now - 300, 1);
         write_w("w-3", 10, now, 3);
@@ -299,7 +318,15 @@ mod tests {
         std::fs::write(dir.join("ignored.json.tmp"), b"{}").unwrap();
         std::fs::write(dir.join("oversized.json"), vec![b' '; MAX_PAYLOAD_BYTES + 1]).unwrap();
 
-        let found = scan_widgets_dir(&dir, now, |pid, _| pid == 10);
+        let found = scan_widgets_dir(
+            &dir,
+            now,
+            |id| (id != "w-uninstalled").then(|| PathBuf::from(format!("/addons/{id}/0.1.0/{id}.exe"))),
+            |pid, _, exe| {
+                assert!(exe.starts_with("/addons/") && exe.extension().is_some_and(|e| e == "exe"));
+                pid == 10 && exe != PathBuf::from("/addons/w-spoofed/0.1.0/w-spoofed.exe")
+            },
+        );
         let ids: Vec<&str> = found.iter().map(|w| w.id.as_str()).collect();
         assert_eq!(ids, ["w-1", "w-2", "w-3", "w-4"]);
 

@@ -4,7 +4,6 @@
 //! and optional trusted footer action button (`--settings` or `--dock-action <slug>`). The 1-second
 //! countdown ticker runs strictly while the panel is open and showing a widget with `countdown_target_unix`.
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::*;
@@ -177,21 +176,6 @@ pub(crate) fn action_args(theme: &str, lang: &str, action: &ValidatedAction) -> 
     args
 }
 
-/// Opt-in allowlisted directories for resolving a live same-user widget process in local dev mode.
-/// Empty in production (when neither `RUSTYFILES_WIDGET_DEV_DIR` nor `RUSTYFILES_CONFIG_DIR` is set).
-pub(crate) fn dev_allowed_roots(dev_dir_env: Option<&str>, config_dir_set: bool, addons_root: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(dir) = dev_dir_env.map(str::trim).filter(|s| !s.is_empty()) {
-        roots.push(PathBuf::from(dir));
-    }
-    if config_dir_set
-        && let Some(root) = addons_root
-    {
-        roots.push(root);
-    }
-    roots
-}
-
 /// Dispatches a validated footer action strictly off the UI thread, closing the flyout immediately.
 fn dispatch_footer_action(widget: &ValidatedWidget, action: ValidatedAction, cx: &mut App) {
     let (theme, lang) = match cx.try_global::<crate::settings::Settings>() {
@@ -208,8 +192,6 @@ fn dispatch_footer_action(widget: &ValidatedWidget, action: ValidatedAction, cx:
     };
     let args = action_args(theme, &lang, &action);
     let id = widget.id.clone();
-    let pid = widget.pid;
-    let pid_start_ms = widget.pid_start_unix_ms;
     crate::addon_look::refresh(cx);
     let look = crate::addon_look::path();
     rf_win::look::win::allow_any_foreground();
@@ -217,17 +199,8 @@ fn dispatch_footer_action(widget: &ValidatedWidget, action: ValidatedAction, cx:
 
     cx.background_executor()
         .spawn(async move {
-            let exe = crate::addons::program(&id).or_else(|| {
-                let dev_dir = std::env::var("RUSTYFILES_WIDGET_DEV_DIR").ok();
-                let config_set = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some();
-                let roots = dev_allowed_roots(dev_dir.as_deref(), config_set, crate::addons::root());
-                if roots.is_empty() {
-                    return None;
-                }
-                rf_win::dock::widget_proc::dev_exe_of_pid(pid, pid_start_ms, &roots)
-            });
-            let Some(exe) = exe else {
-                log::warn!("dock: widget {id} footer action ignored (no trusted executable found)");
+            let Some(exe) = crate::addons::program(&id) else {
+                log::warn!("dock: widget {id} footer action ignored (add-on is not installed)");
                 return;
             };
             let mut cmd = std::process::Command::new(&exe);
@@ -658,14 +631,12 @@ impl Render for WidgetPanelView {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use rf_core::dock_widget::{
         IconTint, RowState, ValidatedAction, ValidatedFooterAction, ValidatedPanel, ValidatedPill, ValidatedRow, ValidatedWidget, WidgetDir, WidgetIcon,
         WidgetPosition, WidgetSlot, WidgetTextSize,
     };
 
-    use super::{FOOTER_H, HEADER_H, HERO_BARE_H, HERO_WITH_LABEL_H, MAX_H, MIN_H, PAD, ROW_GAP, ROW_H, SECTION_GAP, SUBTITLE_H, WIDTH, action_args, dev_allowed_roots, size_for};
+    use super::{FOOTER_H, HEADER_H, HERO_BARE_H, HERO_WITH_LABEL_H, MAX_H, MIN_H, PAD, ROW_GAP, ROW_H, SECTION_GAP, SUBTITLE_H, WIDTH, action_args, size_for};
 
     fn widget_with(panel: Option<ValidatedPanel>) -> ValidatedWidget {
         ValidatedWidget {
@@ -773,15 +744,5 @@ mod tests {
             action_args("light", "ar", &ValidatedAction::Custom("refresh".into())),
             vec!["--theme", "light", "--lang", "ar", "--dock-action", "refresh"]
         );
-    }
-
-    #[test]
-    fn dev_allowed_roots_stay_empty_unless_opted_in() {
-        let addons = PathBuf::from("/tmp/addons");
-        assert!(dev_allowed_roots(None, false, Some(addons.clone())).is_empty());
-        assert!(dev_allowed_roots(Some("   "), false, Some(addons.clone())).is_empty());
-        assert_eq!(dev_allowed_roots(Some("/tmp/dev"), false, Some(addons.clone())), vec![PathBuf::from("/tmp/dev")]);
-        assert_eq!(dev_allowed_roots(None, true, Some(addons.clone())), vec![addons.clone()]);
-        assert_eq!(dev_allowed_roots(Some("/tmp/dev"), true, Some(addons.clone())), vec![PathBuf::from("/tmp/dev"), addons]);
     }
 }
